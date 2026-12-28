@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from datetime import datetime
 
 from aiohttp import web
 from telegram import Update
@@ -13,6 +14,7 @@ from telegram.ext import (
 )
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+from telethon.errors import FloodWaitError
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,24 +26,200 @@ BOT_TOKEN = os.environ.get('BOT_TOKEN')
 BOT_PASSWORD = os.environ.get('BOT_PASSWORD', '')
 
 if not BOT_TOKEN:
-    raise ValueError("❌ BOT_TOKEN environment variable is required")
+    raise ValueError("❌ BOT_TOKEN required")
 if not BOT_PASSWORD:
-    raise ValueError("❌ BOT_PASSWORD environment variable is required")
+    raise ValueError("❌ BOT_PASSWORD required")
 
 AUTH_USERS: set[int] = set()
 USER_CLIENT: TelegramClient | None = None
+BOT_APP: Application | None = None
+
+TASKS: dict[str, 'Task'] = {}
+TASK_COUNTER = 0
+EVENT_LOG: list[dict] = []
+MAX_LOG = 100
+STATS = {'total_sent': 0, 'total_failed': 0}
 
 
-def is_authenticated(user_id: int) -> bool:
-    return user_id in AUTH_USERS
+class Task:
+    def __init__(self, task_id, chat, message, mode, interval, delay, count, user_id, description):
+        self.task_id = task_id
+        self.chat = chat
+        self.message = message
+        self.mode = mode
+        self.interval = interval
+        self.delay = delay
+        self.count = count
+        self.user_id = user_id
+        self.description = description
+        self.sent = 0
+        self.failed = 0
+        self.running = True
+        self.asyncio_task: asyncio.Task | None = None
+
+    def cancel(self):
+        self.running = False
+        if self.asyncio_task and not self.asyncio_task.done():
+            self.asyncio_task.cancel()
 
 
-async def require_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+def log_event(text: str):
+    entry = {'time': datetime.now().strftime('%H:%M:%S'), 'text': text}
+    EVENT_LOG.append(entry)
+    if len(EVENT_LOG) > MAX_LOG:
+        EVENT_LOG.pop(0)
+    logger.info(text)
+
+
+async def notify_user(user_id: int, text: str):
+    if BOT_APP:
+        try:
+            await BOT_APP.bot.send_message(user_id, text)
+        except Exception as e:
+            logger.warning(f"Failed to notify user: {e}")
+
+
+def parse_duration(s: str) -> float:
+    s = s.strip().lower()
+    if s.endswith('ms'):
+        return float(s[:-2]) / 1000.0
+    if s.endswith('s'):
+        return float(s[:-1])
+    if s.endswith('m'):
+        return float(s[:-1]) * 60.0
+    if s.endswith('h'):
+        return float(s[:-1]) * 3600.0
+    if s.endswith('d'):
+        return float(s[:-1]) * 86400.0
+    return float(s)
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 1:
+        return f"{seconds*1000:.0f}ms"
+    if seconds < 60:
+        return f"{seconds:.2f}s"
+    if seconds < 3600:
+        return f"{seconds/60:.2f}m"
+    if seconds < 86400:
+        return f"{seconds/3600:.2f}h"
+    return f"{seconds/86400:.2f}d"
+
+
+def parse_schedule(parts: list[str]) -> tuple:
+    if not parts:
+        raise ValueError("جدولة فارغة")
+    first = parts[0].lower()
+    if first == 'now':
+        return ('once', 0.0, 0.0, 1)
+    if first == 'once':
+        if len(parts) < 2:
+            raise ValueError("once يحتاج مدة (مثال: once 1h)")
+        delay = parse_duration(parts[1])
+        return ('once', 0.0, delay, 1)
+    if first == 'every':
+        if len(parts) < 2:
+            raise ValueError("every يحتاج فاصلًا (مثال: every 2m)")
+        interval = parse_duration(parts[1])
+        count = None
+        if len(parts) >= 3:
+            try:
+                count = int(parts[2])
+                if count < 1:
+                    raise ValueError("العدد يجب أن يكون >= 1")
+            except ValueError:
+                raise ValueError(f"عدد غير صحيح: {parts[2]}")
+        return ('every', interval, 0.0, count)
+    raise ValueError(f"وضع غير معروف: {first} — استخدم: now | once <time> | every <interval> [count]")
+
+
+async def resolve_chat(chat_input: str):
+    chat_input = chat_input.strip()
+    if 't.me/' in chat_input and not chat_input.startswith(('http://', 'https://')):
+        chat_input = 'https://' + chat_input
+    if chat_input.lstrip('-').isdigit():
+        try:
+            return await USER_CLIENT.get_entity(int(chat_input))
+        except Exception:
+            pass
+    return await USER_CLIENT.get_entity(chat_input)
+
+
+async def _send_one(task: Task, entity) -> bool:
+    while task.running:
+        try:
+            await USER_CLIENT.send_message(entity, task.message)
+            task.sent += 1
+            STATS['total_sent'] += 1
+            log_event(f"✅ Task #{task.task_id}: أُرسل إلى {task.chat} (sent={task.sent})")
+            return True
+        except FloodWaitError as e:
+            log_event(f"⏳ FloodWait {e.seconds}s — Task #{task.task_id}")
+            try:
+                await asyncio.sleep(e.seconds + 1)
+            except asyncio.CancelledError:
+                raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            task.failed += 1
+            STATS['total_failed'] += 1
+            log_event(f"❌ Task #{task.task_id}: {e}")
+            return False
+    return False
+
+
+async def _run_task(task: Task):
+    try:
+        try:
+            entity = await resolve_chat(task.chat)
+        except Exception as e:
+            log_event(f"❌ Task #{task.task_id}: تعذّر الوصول إلى '{task.chat}': {e}")
+            await notify_user(task.user_id, f"❌ المهمة #{task.task_id}: تعذّر الوصول إلى {task.chat}\n{e}")
+            return
+
+        if task.mode == 'once':
+            if task.delay > 0:
+                try:
+                    await asyncio.sleep(task.delay)
+                except asyncio.CancelledError:
+                    raise
+            if not task.running:
+                return
+            await _send_one(task, entity)
+        else:
+            while task.running:
+                if task.count is not None and task.sent >= task.count:
+                    break
+                if not USER_CLIENT or not USER_CLIENT.is_connected():
+                    log_event(f"⚠️ Task #{task.task_id}: USER_CLIENT disconnected")
+                    await notify_user(task.user_id, f"⚠️ المهمة #{task.task_id}: الحساب غير متصل، تم الإيقاف.")
+                    break
+                await _send_one(task, entity)
+                if task.count is not None and task.sent >= task.count:
+                    break
+                if task.interval > 0:
+                    try:
+                        await asyncio.sleep(task.interval)
+                    except asyncio.CancelledError:
+                        raise
+    except asyncio.CancelledError:
+        log_event(f"🛑 Task #{task.task_id} أُلغيت")
+    except Exception as e:
+        log_event(f"❌ Task #{task.task_id} انهارت: {e}")
+    finally:
+        task.running = False
+        TASKS.pop(str(task.task_id), None)
+        log_event(f"🏁 Task #{task.task_id} انتهت (sent={task.sent}, failed={task.failed})")
+
+
+def is_authenticated(uid): return uid in AUTH_USERS
+
+
+async def require_auth(update, context):
     if is_authenticated(update.effective_user.id):
         return True
-    await update.message.reply_text(
-        "🔐 هذا البوت محمي بكلمة سر.\nأرسل كلمة السر للوصول."
-    )
+    await update.message.reply_text("🔐 هذا البوت محمي بكلمة سر.\nأرسل كلمة السر للوصول.")
     return False
 
 
@@ -49,162 +227,247 @@ async def health(request):
     return web.Response(text="OK")
 
 
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start_cmd(update, context):
     if is_authenticated(update.effective_user.id):
-        await update.message.reply_text(
-            "✅ أنت مصادق بالفعل.\nأرسل /help لرؤية الأوامر."
-        )
+        await update.message.reply_text("✅ أنت مصادق بالفعل.\nأرسل /help لرؤية الأوامر.")
         return
-    await update.message.reply_text(
-        "🔐 أهلاً! هذا البوت محمي.\nأرسل كلمة السر للمتابعة:"
-    )
+    await update.message.reply_text("🔐 أهلاً! هذا البوت محمي.\nأرسل كلمة السر للمتابعة:")
 
 
-async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_auth(update, context):
-        return
+async def ping_cmd(update, context):
+    if not await require_auth(update, context): return
     await update.message.reply_text("🏓 Pong!")
 
 
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_auth(update, context):
-        return
+async def help_cmd(update, context):
+    if not await require_auth(update, context): return
     await update.message.reply_text(
-        "📋 الأوامر المتاحة:\n\n"
-        "/start - بدء\n"
-        "/ping - اختبار الاتصال\n"
-        "/status - حالة الاتصال بحسابك الشخصي\n"
-        "/whoami - معلومات حسابك الشخصي\n"
-        "/logout - تسجيل الخروج من البوت\n"
-        "/help - هذه القائمة"
+        "📋 الأوامر:\n\n"
+        "/send <chat> <schedule> | <message> — إرسال رسالة\n"
+        "/tasks — عرض المهام النشطة\n"
+        "/cancel <id|all> — إلغاء مهمة\n"
+        "/stats — الإحصائيات\n"
+        "/log [n] — آخر الأحداث\n"
+        "/status — حالة حسابك\n"
+        "/whoami — معلومات حسابك\n"
+        "/logout — خروج من البوت\n"
+        "/help — هذه القائمة\n\n"
+        "📝 أمثلة /send:\n"
+        "/send @mychannel now | مرحبا\n"
+        "/send @mychannel once 1h | بعد ساعة\n"
+        "/send @mychannel every 2m | كل دقيقتين\n"
+        "/send @mychannel every 2m 5 | 5 مرات\n"
+        "/send @mychannel every 0.01s | كل 10ms"
     )
 
 
-async def logout_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if user_id in AUTH_USERS:
-        AUTH_USERS.discard(user_id)
-        await update.message.reply_text(
-            "✅ تم تسجيل الخروج. أرسل كلمة السر مرة أخرى للدخول."
-        )
+async def logout_cmd(update, context):
+    uid = update.effective_user.id
+    if uid in AUTH_USERS:
+        AUTH_USERS.discard(uid)
+        await update.message.reply_text("✅ تم تسجيل الخروج.")
     else:
-        await update.message.reply_text("ℹ️ أنت غير مسجل الدخول أصلًا.")
+        await update.message.reply_text("ℹ️ غير مسجل الدخول.")
 
 
-async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_auth(update, context):
-        return
-
+async def status_cmd(update, context):
+    if not await require_auth(update, context): return
     if not USER_CLIENT:
-        await update.message.reply_text(
-            "❌ عميل المستخدم غير مهيأ.\n"
-            "TELETHON_SESSION غير موجود أو غير صالح.\n"
-            "راجع السجل (Logs) على Render."
-        )
+        await update.message.reply_text("❌ عميل المستخدم غير مهيأ.")
         return
-
     try:
         connected = USER_CLIENT.is_connected()
         authorized = await USER_CLIENT.is_user_authorized()
-
         if connected and authorized:
             me = await USER_CLIENT.get_me()
             await update.message.reply_text(
-                f"✅ متصل ومصادق\n"
-                f"الحساب: {me.first_name} (@{me.username or 'N/A'})\n"
-                f"ID: {me.id}"
+                f"✅ متصل ومصادق\nالحساب: {me.first_name} (@{me.username or 'N/A'})\nID: {me.id}"
             )
         elif connected:
-            await update.message.reply_text(
-                "⚠️ متصل لكن غير مصادق.\nالجلسة قد تكون منتهية."
-            )
+            await update.message.reply_text("⚠️ متصل لكن غير مصادق.")
         else:
             await update.message.reply_text("❌ غير متصل.")
     except Exception as e:
         await update.message.reply_text(f"❌ خطأ: {e}")
 
 
-async def whoami_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_auth(update, context):
-        return
-
+async def whoami_cmd(update, context):
+    if not await require_auth(update, context): return
     if not USER_CLIENT or not await USER_CLIENT.is_user_authorized():
-        await update.message.reply_text(
-            "❌ حساب المستخدم غير متصل.\n"
-            "استخدم /status للتحقق."
-        )
+        await update.message.reply_text("❌ الحساب غير متصل.")
         return
-
     me = await USER_CLIENT.get_me()
     phone = f"+{me.phone}" if me.phone else "غير متاح"
     await update.message.reply_text(
-        f"👤 مسجل الدخول كـ:\n"
-        f"الاسم: {me.first_name} {me.last_name or ''}\n"
-        f"اسم المستخدم: @{me.username or 'بدون'}\n"
-        f"المعرّف: {me.id}\n"
+        f"👤 الاسم: {me.first_name} {me.last_name or ''}\n"
+        f"Username: @{me.username or 'بدون'}\n"
+        f"ID: {me.id}\n"
         f"الهاتف: {phone}"
     )
 
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    text = update.message.text
-
-    if not is_authenticated(user_id):
-        if text == BOT_PASSWORD:
-            AUTH_USERS.add(user_id)
-            logger.info(f"✅ User {user_id} authenticated")
-            await update.message.reply_text(
-                "✅ تم التحقق بنجاح!\nأرسل /help لرؤية الأوامر."
-            )
-        else:
-            logger.warning(f"❌ Failed auth attempt from {user_id}")
-            await update.message.reply_text("❌ كلمة سر خاطئة. حاول مرة أخرى.")
+async def send_cmd(update, context):
+    if not await require_auth(update, context): return
+    if not USER_CLIENT or not await USER_CLIENT.is_user_authorized():
+        await update.message.reply_text("❌ الحساب الشخصي غير متصل.")
         return
 
+    text = update.message.text or ''
+    first_space = text.find(' ')
+    rest = text[first_space + 1:].strip() if first_space != -1 else ''
+
+    if '|' not in rest:
+        await update.message.reply_text(
+            "❌ الصيغة:\n/send <chat> <schedule> | <message>\n\n"
+            "استخدم /help للأمثلة."
+        )
+        return
+
+    left, message = rest.split('|', 1)
+    message = message.strip()
+    if not message:
+        await update.message.reply_text("❌ الرسالة فارغة.")
+        return
+
+    parts = left.strip().split()
+    if len(parts) < 2:
+        await update.message.reply_text("❌ يجب تحديد الدردشة والجدولة.")
+        return
+
+    chat = parts[0]
+    schedule_parts = parts[1:]
+
+    try:
+        mode, interval, delay, count = parse_schedule(schedule_parts)
+    except ValueError as e:
+        await update.message.reply_text(f"❌ خطأ في الجدولة: {e}")
+        return
+
+    global TASK_COUNTER
+    TASK_COUNTER += 1
+    tid = TASK_COUNTER
+
+    if mode == 'once':
+        desc = f"مرة واحدة {'الآن' if delay == 0 else f'بعد {format_duration(delay)}'}"
+    else:
+        cnt = f"{count} مرة" if count else "لا نهائي"
+        desc = f"متكرر كل {format_duration(interval)} ({cnt})"
+
+    task = Task(tid, chat, message, mode, interval, delay, count, update.effective_user.id, desc)
+    TASKS[str(tid)] = task
+    task.asyncio_task = asyncio.create_task(_run_task(task))
+
     await update.message.reply_text(
-        "❓ أمر غير معروف. استخدم /help لعرض الأوامر."
+        f"✅ المهمة #{tid}\n"
+        f"📤 {desc}\n"
+        f"🎯 إلى: {chat}\n\n"
+        f"استخدم /tasks للمتابعة، /cancel {tid} للإلغاء."
     )
+
+
+async def tasks_cmd(update, context):
+    if not await require_auth(update, context): return
+    if not TASKS:
+        await update.message.reply_text("📋 لا توجد مهام نشطة.")
+        return
+    lines = ["📋 المهام النشطة:"]
+    for tid, task in list(TASKS.items()):
+        status = "🟢" if task.running else "🔴"
+        sent = f"{task.sent}" + (f"/{task.count}" if task.count else "")
+        lines.append(
+            f"\n{status} #{tid} — {task.description}\n"
+            f"   إلى: {task.chat}\n"
+            f"   أُرسل: {sent} | فشل: {task.failed}"
+        )
+    await update.message.reply_text("\n".join(lines))
+
+
+async def cancel_cmd(update, context):
+    if not await require_auth(update, context): return
+    if not context.args:
+        await update.message.reply_text("❌ استخدم: /cancel <id> أو /cancel all")
+        return
+    arg = context.args[0].lower()
+    if arg == 'all':
+        n = len(TASKS)
+        for t in list(TASKS.values()):
+            t.cancel()
+        TASKS.clear()
+        await update.message.reply_text(f"✅ تم إلغاء {n} مهمة.")
+        return
+    if arg in TASKS:
+        t = TASKS.pop(arg)
+        t.cancel()
+        await update.message.reply_text(f"✅ تم إلغاء المهمة #{arg}.")
+    else:
+        await update.message.reply_text(f"❌ المهمة #{arg} غير موجودة.")
+
+
+async def stats_cmd(update, context):
+    if not await require_auth(update, context): return
+    active = len([t for t in TASKS.values() if t.running])
+    await update.message.reply_text(
+        f"📊 الإحصائيات:\n\n"
+        f"✅ أُرسل: {STATS['total_sent']}\n"
+        f"❌ فشل: {STATS['total_failed']}\n"
+        f"🟢 مهام نشطة: {active}\n"
+        f"📋 إجمالي المهام في الذاكرة: {len(TASKS)}"
+    )
+
+
+async def log_cmd(update, context):
+    if not await require_auth(update, context): return
+    if not EVENT_LOG:
+        await update.message.reply_text("📋 لا توجد أحداث.")
+        return
+    n = 20
+    if context.args:
+        try:
+            n = min(50, max(1, int(context.args[0])))
+        except ValueError:
+            pass
+    recent = EVENT_LOG[-n:]
+    lines = [f"[{e['time']}] {e['text']}" for e in recent]
+    text = "📋 آخر الأحداث:\n\n" + "\n".join(lines)
+    if len(text) > 4000:
+        text = text[:4000] + "\n... (مقطوع)"
+    await update.message.reply_text(text)
+
+
+async def handle_text(update, context):
+    uid = update.effective_user.id
+    text = update.message.text
+    if not is_authenticated(uid):
+        if text == BOT_PASSWORD:
+            AUTH_USERS.add(uid)
+            await update.message.reply_text("✅ تم التحقق!\nأرسل /help لرؤية الأوامر.")
+        else:
+            await update.message.reply_text("❌ كلمة سر خاطئة.")
+        return
+    await update.message.reply_text("❓ أمر غير معروف. استخدم /help.")
 
 
 async def init_user_client():
     global USER_CLIENT
     session_str = os.environ.get('TELETHON_SESSION', '').strip()
     if not session_str:
-        logger.warning(
-            "⚠️ TELETHON_SESSION not set. "
-            "Generate one with generate_session.py and add it to Render."
-        )
+        logger.warning("⚠️ TELETHON_SESSION not set")
         return
-
-    api_id_str = os.environ.get('API_ID', '').strip()
-    api_hash = os.environ.get('API_HASH', '').strip()
-    if not api_id_str or not api_hash:
-        logger.error("❌ API_ID or API_HASH not set")
-        return
-
     try:
-        api_id = int(api_id_str)
+        api_id = int(os.environ.get('API_ID', '0'))
+        api_hash = os.environ.get('API_HASH', '')
     except ValueError:
-        logger.error("❌ API_ID must be a number")
+        logger.error("❌ Invalid API_ID/API_HASH")
         return
-
     try:
         client = TelegramClient(StringSession(session_str), api_id, api_hash)
         await client.connect()
-
         if await client.is_user_authorized():
             me = await client.get_me()
-            logger.info(
-                f"✅ User client connected as {me.first_name} "
-                f"(@{me.username or 'no username'})"
-            )
+            logger.info(f"✅ User client connected as {me.first_name} (@{me.username or 'N/A'})")
             USER_CLIENT = client
         else:
-            logger.error(
-                "❌ Session not authorized. "
-                "Generate a new one with generate_session.py"
-            )
+            logger.error("❌ Session not authorized")
             await client.disconnect()
     except Exception as e:
         logger.error(f"❌ Failed to connect user client: {e}")
@@ -223,11 +486,12 @@ async def run_web_server():
 
 
 async def main():
+    global BOT_APP
     await run_web_server()
-
     asyncio.create_task(init_user_client())
 
     application = Application.builder().token(BOT_TOKEN).build()
+    BOT_APP = application
 
     application.add_handler(CommandHandler("start", start_cmd))
     application.add_handler(CommandHandler("ping", ping_cmd))
@@ -235,10 +499,12 @@ async def main():
     application.add_handler(CommandHandler("logout", logout_cmd))
     application.add_handler(CommandHandler("status", status_cmd))
     application.add_handler(CommandHandler("whoami", whoami_cmd))
-
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
-    )
+    application.add_handler(CommandHandler("send", send_cmd))
+    application.add_handler(CommandHandler("tasks", tasks_cmd))
+    application.add_handler(CommandHandler("cancel", cancel_cmd))
+    application.add_handler(CommandHandler("stats", stats_cmd))
+    application.add_handler(CommandHandler("log", log_cmd))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     await application.initialize()
     await application.start()
