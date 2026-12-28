@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+*.session
+*.session-journal
+venv/
+.venv/
+.vscode/
+.idea/
+*.log
