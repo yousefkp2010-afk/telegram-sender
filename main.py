@@ -2,6 +2,7 @@ import asyncio
 import io
 import logging
 import os
+import re
 from datetime import datetime
 
 from aiohttp import web
@@ -39,13 +40,20 @@ TASKS: dict[str, 'Task'] = {}
 TASK_COUNTER = 0
 EVENT_LOG: list[dict] = []
 MAX_LOG = 100
-STATS = {'total_sent': 0, 'total_failed': 0, 'sendget_ok': 0, 'sendget_fail': 0}
+STATS = {
+    'total_sent': 0, 'total_failed': 0,
+    'sendget_ok': 0, 'sendget_fail': 0,
+    'superask_ok': 0, 'superask_fail': 0,
+}
 
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_DOWNLOAD_COUNT = 30
 
-# === كشف رسائل "جاري المعالجة" ===
+SOURCE_TIMEOUT = 150.0
+MERGER_TIMEOUT = 240.0
+MERGER_PROMPT_MAX = 3500
+
 PROCESSING_KEYWORDS = [
     'processing', 'thinking', 'generating', 'creating', 'drawing',
     'rendering', 'crafting', 'composing', 'building', 'loading',
@@ -55,12 +63,10 @@ PROCESSING_KEYWORDS = [
     'جاري', 'انتظر', 'الانتظار', 'لحظة', 'تفكير', 'معالجة',
     'إنشاء', 'توليد', 'رسم', 'تحضير', 'إعداد',
 ]
-
 PROCESSING_EMOJIS = [
     '🎨', '🖌️', '🖼️', '⏳', '⌛', '🔄', '⚙️', '✍️', '✏️',
     '🛠️', '🔨', '📝', '💭', '🤔', '👨‍🎨', '🎭', '🎬',
 ]
-
 SUBSTANTIVE_MARKERS = [
     "here's", "here is", "here are", "this is", "that's",
     "your image", "your photo", "your video", "your file",
@@ -68,7 +74,6 @@ SUBSTANTIVE_MARKERS = [
     "final", "result", "answer", "done!",
     "هذه", "هذا", "الصورة", "النتيجة", "الجواب", "تم",
 ]
-
 ACTIVE_SENDGETS: set[tuple] = set()
 
 
@@ -276,20 +281,17 @@ async def help_cmd(update, context):
         "📋 الأوامر:\n\n"
         "/send <chat> <schedule> | <message> — إرسال رسالة\n"
         "/sendget <chat> [timeout=60s] | <message> — إرسال وانتظار الرد\n"
+        "/superask @bot1 & @bot2 then @merger : <message> — دمج آراء عدة بوتات\n"
         "/ask — اسم بديل لـ /sendget\n"
         "/get <chat> [count] [save] [media] [download] — جلب الرسائل\n"
-        "/tasks — عرض المهام النشطة\n"
-        "/cancel <id|all> — إلغاء مهمة\n"
-        "/stats — الإحصائيات\n"
-        "/log [n] — آخر الأحداث\n"
-        "/status — حالة حسابك\n"
-        "/whoami — معلومات حسابك\n"
-        "/logout — خروج من البوت\n"
-        "/help — هذه القائمة\n\n"
+        "/tasks / /cancel / /stats / /log / /status / /whoami / /logout / /help\n\n"
         "📝 أمثلة /sendget:\n"
         "/sendget @DeepSeek_bot | ما هو 2+2؟\n"
-        "/sendget @ImageBot timeout=120s | ارسم قطة\n"
-        "/ask @bot | سؤال سريع"
+        "/sendget @ImageBot timeout=120s | ارسم قطة\n\n"
+        "📝 أمثلة /superask:\n"
+        "/superask @DeepSeek_bot & @ChatGPT_bot then @Gemini_bot : ما هو 2+2؟\n"
+        "/superask @bot1 & @bot2 & @bot3 then @merger : سؤال معقد\n\n"
+        "⚠️ /superask: نص فقط، للأسئلة المعقدة (أوقات طويلة: مصدر 150s، دمج 240s)"
     )
 
 
@@ -672,30 +674,24 @@ async def get_cmd(update, context):
 
 # === /sendget ===
 def looks_like_processing(text: str) -> bool:
-    """يحدّد إن كانت الرسالة إشارة 'جاري المعالجة' (يجب الانتظار أكثر)."""
     if not text:
         return False
     stripped = text.strip()
     if len(stripped) > 150:
         return False
-
     lower = stripped.lower()
 
-    # وجود علامة "نتيجة نهائية" يُلغي اعتبارها معالجة
     for marker in SUBSTANTIVE_MARKERS:
         if marker in lower:
             return False
 
-    # كلمات مفتاحية للمعالجة
     for kw in PROCESSING_KEYWORDS:
         if kw in lower:
             return True
 
-    # ينتهي بنقاط ثلاث (غالبًا "المزيد قادم")
     if (stripped.endswith('...') or stripped.endswith('…')) and len(stripped) < 100:
         return True
 
-    # إيموجي معالجة + نص قصير
     if len(stripped) < 50:
         for emoji in PROCESSING_EMOJIS:
             if emoji in stripped:
@@ -705,7 +701,6 @@ def looks_like_processing(text: str) -> bool:
 
 
 def classify_message(msg) -> str:
-    """يعيد 'processing' أو 'substantive'."""
     text = msg.message or ''
     if msg.media:
         return 'substantive'
@@ -716,13 +711,6 @@ def classify_message(msg) -> str:
 
 async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
                                 progress_callback=None):
-    """
-    جمع ردود البوت بعد إرسال رسالة.
-
-    - رسائل 'المعالجة' لا تُنهي الانتظار
-    - ينتظر حتى timeout أو (وجود رد نهائي + هدوء quiet_period)
-    - يفحص التعديلات على الرسائل دوريًا
-    """
     responses = []
     start = asyncio.get_event_loop().time()
     last_received = None
@@ -732,7 +720,6 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
 
     substantive_ids: set[int] = set()
     processing_ids: set[int] = set()
-
     REFRESH_INTERVAL = 10.0
 
     while True:
@@ -742,28 +729,19 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
         if elapsed > timeout:
             break
 
-        # === قرار الخروج ===
         if last_received:
             time_since_last = now - last_received
 
             if substantive_ids and not processing_ids:
-                # لدينا رد نهائي فقط — اخرج بعد الهدوء
                 if time_since_last > quiet_period:
                     break
-
             elif substantive_ids and processing_ids:
-                # لدينا الاثنان — اخرج إذا كانت آخر رسالة نهائية ومرّت فترة الهدوء
                 latest_id = max(substantive_ids | processing_ids)
                 if latest_id in substantive_ids and time_since_last > quiet_period:
                     break
-                # إذا كانت آخر رسالة "معالجة"، ابقَ منتظرًا أكثر
                 elif time_since_last > 20.0:
                     break
 
-            # إذا كانت كل الرسائل "معالجة" فقط — ابقَ منتظرًا حتى timeout
-            # (لا يوجد شرط خروج هنا)
-
-        # === تحديثات التقدم ===
         if progress_callback and not substantive_ids and now - last_progress > 15:
             try:
                 await progress_callback(elapsed)
@@ -771,7 +749,6 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
                 pass
             last_progress = now
 
-        # === فحص الرسائل الجديدة ===
         try:
             new_msgs = await USER_CLIENT.get_messages(entity, min_id=last_id, limit=10)
             new_msgs = [m for m in new_msgs if not m.out and m.id > last_id]
@@ -791,7 +768,6 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
         except Exception as e:
             logger.error(f"Poll error: {e}")
 
-        # === فحص دوري للتعديلات (بعض البوتات تعدّل رسالة 'المعالجة' لتصبح الرد) ===
         if responses and now - last_refresh > REFRESH_INTERVAL:
             try:
                 ids = [m.id for m in responses]
@@ -803,7 +779,6 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
                     fresh.sort(key=lambda m: m.id)
                     if fresh:
                         responses = fresh
-                        # إعادة التصنيف بعد التعديل
                         substantive_ids.clear()
                         processing_ids.clear()
                         for m in fresh:
@@ -818,7 +793,6 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
 
         await asyncio.sleep(0.5)
 
-    # === تحديث نهائي للرسائل (للتعديلات) ===
     if responses:
         try:
             ids = [m.id for m in responses]
@@ -833,7 +807,6 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
         except Exception as e:
             logger.error(f"Final refresh error: {e}")
 
-    # === تصنيف نهائي ===
     substantive = []
     processing = []
     for m in responses:
@@ -844,6 +817,26 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
             substantive.append(m)
 
     return {'all': responses, 'substantive': substantive, 'processing': processing}
+
+
+async def run_single_ask(entity, chat_name, message, timeout, progress_callback=None):
+    """Send one message and collect responses. Returns dict."""
+    try:
+        sent = await USER_CLIENT.send_message(entity, message)
+    except FloodWaitError as e:
+        try:
+            await asyncio.sleep(e.seconds + 1)
+            sent = await USER_CLIENT.send_message(entity, message)
+        except Exception as e2:
+            return {'error': f"FloodWait ثم فشل: {e2}", 'substantive': [], 'processing': []}
+    except Exception as e:
+        return {'error': str(e), 'substantive': [], 'processing': []}
+
+    result = await collect_bot_responses(
+        entity, sent.id, timeout=timeout, quiet_period=5.0,
+        progress_callback=progress_callback
+    )
+    return result
 
 
 async def sendget_cmd(update, context):
@@ -903,20 +896,7 @@ async def sendget_cmd(update, context):
 
     ACTIVE_SENDGETS.add(key)
     try:
-        try:
-            sent = await USER_CLIENT.send_message(entity, message)
-        except FloodWaitError as e:
-            await update.message.reply_text(f"⏳ FloodWait: انتظار {e.seconds}ث...")
-            await asyncio.sleep(e.seconds + 1)
-            try:
-                sent = await USER_CLIENT.send_message(entity, message)
-            except Exception as e2:
-                await update.message.reply_text(f"❌ فشل الإرسال: {e2}")
-                return
-        except Exception as e:
-            await update.message.reply_text(f"❌ فشل الإرسال: {e}")
-            return
-
+        sent = await USER_CLIENT.send_message(entity, message)
         progress_msg = await update.message.reply_text(
             f"📤 أُرسلت الرسالة إلى {chat_input}\n"
             f"⏳ جاري الانتظار (حد أقصى: {int(timeout)}s)..."
@@ -943,39 +923,26 @@ async def sendget_cmd(update, context):
         substantive = result['substantive']
         processing = result['processing']
 
-        # === حالة 1: لا شيء ===
         if not substantive and not processing:
             STATS['sendget_fail'] += 1
             await update.message.reply_text(
-                f"⏱️ انتهى الوقت ({int(timeout)}s) بدون رد من {chat_input}.\n\n"
-                f"أسباب محتملة:\n"
-                f"• البوت بطيء (جرّب: timeout=120s)\n"
-                f"• لم يفهم الرسالة\n"
-                f"• متوقف مؤقتًا"
+                f"⏱️ انتهى الوقت ({int(timeout)}s) بدون رد من {chat_input}."
             )
             log_event(f"⏱️ /sendget: no response from {chat_input}")
             return
 
-        # === حالة 2: معالجة فقط (البوت توقف عند "جاري المعالجة") ===
         if not substantive and processing:
             STATS['sendget_fail'] += 1
             await update.message.reply_text(
-                f"⚠️ البوت ردّ برسالة 'جاري المعالجة' لكن لم يُرسل نتيجة نهائية خلال {int(timeout)}s.\n\n"
-                f"📩 رسائل المعالجة المستلمة ({len(processing)}):"
+                f"⚠️ البوت ردّ برسالة 'جاري المعالجة' لكن لم يُرسل نتيجة نهائية خلال {int(timeout)}s."
             )
             for m in processing:
                 try:
                     await update.message.reply_text(f"• {m.message}")
                 except Exception:
                     pass
-            await update.message.reply_text(
-                f"\n💡 جرّب timeout أطول:\n"
-                f"/sendget {chat_input} timeout=180s | ..."
-            )
-            log_event(f"⚠️ /sendget: only processing from {chat_input} ({len(processing)})")
             return
 
-        # === حالة 3: يوجد رد نهائي ===
         summary_parts = []
         if processing:
             summary_parts.append(f"{len(processing)} معالجة")
@@ -1003,7 +970,6 @@ async def sendget_cmd(update, context):
                         await update.message.reply_text(msg.message[j:j + 4000])
             except Exception as e:
                 logger.error(f"Forward text error: {e}")
-                await update.message.reply_text(f"⚠️ فشل توجيه: {e}")
             await asyncio.sleep(0.2)
 
         if media_responses:
@@ -1019,6 +985,272 @@ async def sendget_cmd(update, context):
 
         STATS['sendget_ok'] += 1
         log_event(f"✅ /sendget: {len(substantive)} substantive from {chat_input}")
+
+    finally:
+        ACTIVE_SENDGETS.discard(key)
+
+
+# === /superask ===
+def build_merger_prompt(original_message: str, source_responses: list[tuple[str, str]]) -> str:
+    header = (
+        "لدي سؤال وآراء من عدة نماذج ذكاء اصطناعي.\n"
+        "رجاءً اختر أفضل إجابة أو ادمج الإجابات في جواب واحد نهائي عالي الجودة.\n\n"
+    )
+    footer = (
+        "\n═══ المطلوب ═══\n"
+        "1. قارن الإجابات بعناية\n"
+        "2. اختر الأفضل أو ادمجها\n"
+        "3. أعطني الإجابة النهائية مباشرة (بدون شرح)\n"
+        "4. صحح أي أخطاء في الإجابات\n"
+    )
+
+    question_block = f"═══ السؤال ═══\n{original_message}\n\n"
+
+    available = MERGER_PROMPT_MAX - len(header) - len(footer) - len(question_block)
+
+    if available < 300:
+        max_q = MERGER_PROMPT_MAX - len(header) - len(footer) - 400
+        if max_q < 100:
+            max_q = 100
+        original_message = original_message[:max_q] + '…'
+        question_block = f"═══ السؤال ═══\n{original_message}\n\n"
+        available = MERGER_PROMPT_MAX - len(header) - len(footer) - len(question_block)
+
+    per_source = max(200, available // max(1, len(source_responses)) - 100)
+
+    parts = [header, question_block]
+    for i, (bot_name, resp) in enumerate(source_responses, 1):
+        if len(resp) > per_source:
+            resp = resp[:per_source] + '…'
+        parts.append(f"═══ إجابة {i} (من {bot_name}) ═══\n{resp}\n")
+
+    parts.append(footer)
+    result = "\n".join(parts)
+
+    if len(result) > MERGER_PROMPT_MAX:
+        result = result[:MERGER_PROMPT_MAX - 20] + '\n... (مقتطع)'
+
+    return result
+
+
+async def superask_cmd(update, context):
+    if not await require_auth(update, context):
+        return
+    if not USER_CLIENT or not await USER_CLIENT.is_user_authorized():
+        await update.message.reply_text("❌ الحساب الشخصي غير متصل.")
+        return
+
+    text = update.message.text or ''
+    first_space = text.find(' ')
+    rest = text[first_space + 1:].strip() if first_space != -1 else ''
+
+    # Split message part
+    if ' : ' in rest:
+        left, message = rest.split(' : ', 1)
+    elif ':' in rest:
+        left, message = rest.split(':', 1)
+    else:
+        await update.message.reply_text(
+            "❌ الصيغة:\n"
+            "/superask @bot1 & @bot2 then @merger : <message>\n\n"
+            "مثال:\n"
+            "/superask @DeepSeek_bot & @ChatGPT_bot then @Gemini_bot : ما هو 2+2؟"
+        )
+        return
+
+    message = message.strip()
+    if not message:
+        await update.message.reply_text("❌ الرسالة فارغة.")
+        return
+
+    left = left.strip()
+    if ' then ' not in left.lower():
+        await update.message.reply_text(
+            "❌ يجب استخدام ' then ' لفصل المصادر عن بوت الدمج.\n"
+            "مثال: @bot1 & @bot2 then @merger"
+        )
+        return
+
+    parts = re.split(r'\s+then\s+', left, maxsplit=1, flags=re.IGNORECASE)
+    if len(parts) != 2:
+        await update.message.reply_text("❌ صيغة 'then' غير صحيحة.")
+        return
+
+    sources_str, merger_str = parts[0].strip(), parts[1].strip()
+    if not sources_str or not merger_str:
+        await update.message.reply_text("❌ يجب تحديد المصادر وبوت الدمج.")
+        return
+
+    source_bots = [s.strip() for s in sources_str.split('&') if s.strip()]
+    if len(source_bots) < 2:
+        await update.message.reply_text("❌ يجب تحديد بوتين على الأقل مفصولين بـ &.")
+        return
+
+    merger_bot = merger_str.split()[0]
+
+    if merger_bot in source_bots:
+        await update.message.reply_text("❌ بوت الدمج يجب أن يكون مختلفًا عن المصادر.")
+        return
+
+    key = (update.effective_user.id, 'superask')
+    if key in ACTIVE_SENDGETS:
+        await update.message.reply_text("⚠️ لديك عملية superask جارية.")
+        return
+
+    ACTIVE_SENDGETS.add(key)
+    try:
+        # Resolve all bots
+        source_entities = []
+        for bot in source_bots:
+            try:
+                entity = await resolve_chat(bot)
+                source_entities.append((bot, entity))
+            except Exception as e:
+                await update.message.reply_text(f"❌ تعذّر الوصول إلى {bot}:\n{e}")
+                return
+
+        try:
+            merger_entity = await resolve_chat(merger_bot)
+        except Exception as e:
+            await update.message.reply_text(f"❌ تعذّر الوصول إلى {merger_bot}:\n{e}")
+            return
+
+        status_msg = await update.message.reply_text(
+            f"🚀 /superask\n"
+            f"📤 إرسال إلى {len(source_bots)} بوت بالتوازي...\n"
+            f"⏳ ثم دمج عبر {merger_bot}\n"
+            f"(قد يستغرق حتى {int(SOURCE_TIMEOUT + MERGER_TIMEOUT)} ثانية)"
+        )
+
+        # Send to all sources in parallel
+        async def ask_source(name, entity):
+            return await run_single_ask(entity, name, message, SOURCE_TIMEOUT)
+
+        results = await asyncio.gather(
+            *[ask_source(name, entity) for name, entity in source_entities],
+            return_exceptions=True
+        )
+
+        responses_for_merge = []
+        per_bot_failed = []
+
+        for (bot_name, _), res in zip(source_entities, results):
+            if isinstance(res, Exception):
+                per_bot_failed.append((bot_name, str(res)))
+                continue
+            if isinstance(res, dict) and res.get('error'):
+                per_bot_failed.append((bot_name, res['error']))
+                continue
+
+            substantive = res.get('substantive', [])
+            if not substantive:
+                per_bot_failed.append((bot_name, "لا رد نهائي"))
+                continue
+
+            texts = []
+            for m in substantive:
+                if m.message and not m.media:
+                    texts.append(m.message.strip())
+
+            if not texts:
+                per_bot_failed.append((bot_name, "ردود بدون نص"))
+                continue
+
+            combined = "\n".join(texts)
+            responses_for_merge.append((bot_name, combined))
+
+        if len(responses_for_merge) < 2:
+            STATS['superask_fail'] += 1
+            try:
+                await status_msg.edit_text(
+                    f"❌ لم يكتمل /superask\n"
+                    f"نجح: {len(responses_for_merge)}/{len(source_bots)}\n"
+                    f"فشل: {', '.join([b for b, _ in per_bot_failed])}\n\n"
+                    f"يحتاج ردين على الأقل للدمج."
+                )
+            except Exception:
+                pass
+            log_event(f"❌ /superask: only {len(responses_for_merge)} responses")
+            return
+
+        # Build merger prompt
+        merger_prompt = build_merger_prompt(message, responses_for_merge)
+
+        try:
+            await status_msg.edit_text(
+                f"✅ استُلمت {len(responses_for_merge)} إجابة\n"
+                f"⏳ إرسال إلى {merger_bot} للدمج (وقت أقصى: {int(MERGER_TIMEOUT)}s)..."
+            )
+        except Exception:
+            pass
+
+        merger_result = await run_single_ask(
+            merger_entity, merger_bot, merger_prompt, MERGER_TIMEOUT
+        )
+
+        if isinstance(merger_result, dict) and merger_result.get('error'):
+            STATS['superask_fail'] += 1
+            try:
+                await status_msg.edit_text(f"❌ فشل الدمج: {merger_result['error']}")
+            except Exception:
+                pass
+            return
+
+        merger_substantive = merger_result.get('substantive', [])
+        merger_texts = []
+        for m in merger_substantive:
+            if m.message:
+                merger_texts.append(m.message.strip())
+
+        if not merger_texts:
+            STATS['superask_fail'] += 1
+            try:
+                await status_msg.edit_text(
+                    f"⚠️ {merger_bot} لم يُرجع رد نهائي للدمج."
+                )
+            except Exception:
+                pass
+            return
+
+        final_answer = "\n".join(merger_texts)
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+        # Summary
+        await update.message.reply_text(
+            f"✅ اكتمل /superask\n"
+            f"📥 استُلمت {len(responses_for_merge)} إجابة\n"
+            f"🧠 تم الدمج عبر: {merger_bot}"
+        )
+
+        if per_bot_failed:
+            await update.message.reply_text(
+                f"⚠️ مصادر فشلت: {', '.join([b for b, _ in per_bot_failed])}"
+            )
+
+        # Source previews
+        for bot_name, resp in responses_for_merge:
+            preview = resp[:400] + '…' if len(resp) > 400 else resp
+            try:
+                await update.message.reply_text(f"💬 من {bot_name}:\n{preview}")
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
+
+        # Final answer
+        await update.message.reply_text("🎯 الإجابة النهائية:")
+        if len(final_answer) <= 4000:
+            await update.message.reply_text(final_answer)
+        else:
+            for i in range(0, len(final_answer), 4000):
+                await update.message.reply_text(final_answer[i:i + 4000])
+                await asyncio.sleep(0.3)
+
+        STATS['superask_ok'] += 1
+        log_event(f"✅ /superask: {len(responses_for_merge)} sources → {merger_bot}")
 
     finally:
         ACTIVE_SENDGETS.discard(key)
@@ -1071,6 +1303,8 @@ async def stats_cmd(update, context):
         f"❌ فشل إرسال: {STATS['total_failed']}\n"
         f"🔄 /sendget نجح: {STATS['sendget_ok']}\n"
         f"🔄 /sendget فشل: {STATS['sendget_fail']}\n"
+        f"🧠 /superask نجح: {STATS['superask_ok']}\n"
+        f"🧠 /superask فشل: {STATS['superask_fail']}\n"
         f"🟢 مهام نشطة: {active}"
     )
 
@@ -1161,6 +1395,7 @@ async def main():
     application.add_handler(CommandHandler("whoami", whoami_cmd))
     application.add_handler(CommandHandler("send", send_cmd))
     application.add_handler(CommandHandler("sendget", sendget_cmd))
+    application.add_handler(CommandHandler("superask", superask_cmd))
     application.add_handler(CommandHandler("ask", sendget_cmd))
     application.add_handler(CommandHandler("get", get_cmd))
     application.add_handler(CommandHandler("tasks", tasks_cmd))
