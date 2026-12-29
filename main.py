@@ -41,6 +41,10 @@ EVENT_LOG: list[dict] = []
 MAX_LOG = 100
 STATS = {'total_sent': 0, 'total_failed': 0}
 
+MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 50 MB — حد البوت
+MAX_PHOTO_BYTES = 10 * 1024 * 1024  # 10 MB — حد الصور
+MAX_DOWNLOAD_COUNT = 30
+
 
 class Task:
     def __init__(self, task_id, chat, message, mode, interval, delay, count, user_id, description):
@@ -131,7 +135,7 @@ def parse_schedule(parts: list[str]) -> tuple:
             except ValueError:
                 raise ValueError(f"عدد غير صحيح: {parts[2]}")
         return ('every', interval, 0.0, count)
-    raise ValueError(f"وضع غير معروف: {first} — استخدم: now | once <time> | every <interval> [count]")
+    raise ValueError(f"وضع غير معروف: {first}")
 
 
 async def resolve_chat(chat_input: str):
@@ -194,7 +198,7 @@ async def _run_task(task: Task):
                     break
                 if not USER_CLIENT or not USER_CLIENT.is_connected():
                     log_event(f"⚠️ Task #{task.task_id}: USER_CLIENT disconnected")
-                    await notify_user(task.user_id, f"⚠️ المهمة #{task.task_id}: الحساب غير متصل، تم الإيقاف.")
+                    await notify_user(task.user_id, f"⚠️ المهمة #{task.task_id}: الحساب غير متصل.")
                     break
                 await _send_one(task, entity)
                 if task.count is not None and task.sent >= task.count:
@@ -245,7 +249,7 @@ async def help_cmd(update, context):
     await update.message.reply_text(
         "📋 الأوامر:\n\n"
         "/send <chat> <schedule> | <message> — إرسال رسالة\n"
-        "/get <chat> [count] [save] [media] — جلب آخر الرسائل\n"
+        "/get <chat> [count] [save] [media] [download] — جلب الرسائل\n"
         "/tasks — عرض المهام النشطة\n"
         "/cancel <id|all> — إلغاء مهمة\n"
         "/stats — الإحصائيات\n"
@@ -254,17 +258,13 @@ async def help_cmd(update, context):
         "/whoami — معلومات حسابك\n"
         "/logout — خروج من البوت\n"
         "/help — هذه القائمة\n\n"
-        "📝 أمثلة /send:\n"
-        "/send @mychannel now | مرحبا\n"
-        "/send @mychannel once 1h | بعد ساعة\n"
-        "/send @mychannel every 2m | كل دقيقتين\n"
-        "/send @mychannel every 2m 5 | 5 مرات\n"
-        "/send @mychannel every 0.01s | كل 10ms\n\n"
         "📝 أمثلة /get:\n"
-        "/get @group 10 — آخر 10 رسائل\n"
-        "/get @group 20 save — حفظ في ملف .txt\n"
-        "/get @group 10 media — وسائط فقط\n"
-        "/get @group 15 save media — وسائط في ملف"
+        "/get @group 10 — آخر 10 رسائل نصية\n"
+        "/get @group 10 save — حفظ في ملف .txt\n"
+        "/get @group 10 media — الرسائل التي بها وسائط فقط\n"
+        "/get @group 10 download — تنزيل الوسائط فعليًا\n"
+        "/get @group 5 download — تنزيل آخر 5 وسائط\n"
+        "/get @group 10 save download — ملف .txt + تنزيل الوسائط"
     )
 
 
@@ -372,7 +372,7 @@ async def send_cmd(update, context):
     )
 
 
-# === /get: جلب آخر الرسائل ===
+# === /get helpers ===
 def _get_sender_name(msg) -> str:
     if msg.sender:
         return (
@@ -392,6 +392,204 @@ def _get_message_text(msg) -> str:
     return text
 
 
+async def _send_as_text(update, messages, chat_input, media_only):
+    MAX_LEN = 4000
+    header = f"📬 آخر {len(messages)} رسالة من {chat_input}"
+    if media_only:
+        header += " (وسائط فقط)"
+    header += ":"
+
+    def build_lines(per_msg_limit: int):
+        lines = [header, ""]
+        for i, msg in enumerate(messages, 1):
+            sender = _get_sender_name(msg)
+            text = _get_message_text(msg)
+            if len(text) > per_msg_limit:
+                text = text[:per_msg_limit] + '…'
+            lines.append(f"{i}. {sender}: {text}")
+        return lines
+
+    for limit in (500, 300, 200, 150, 100, 60, 40, 20):
+        result = "\n".join(build_lines(limit))
+        if len(result) <= MAX_LEN:
+            await update.message.reply_text(result)
+            return
+
+    await update.message.reply_text("⚠️ عدد كبير جدًا، سيتم الإرسال على أجزاء.")
+    lines = build_lines(40)
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > MAX_LEN:
+            if chunk:
+                await update.message.reply_text(chunk)
+            chunk = line
+        else:
+            chunk = (chunk + "\n" + line) if chunk else line
+    if chunk:
+        await update.message.reply_text(chunk)
+
+
+async def _send_as_txt_file(update, messages, chat_input, media_only):
+    lines = [f"# آخر {len(messages)} رسالة من {chat_input}"]
+    if media_only:
+        lines.append("# وسائط فقط")
+    lines.append(f"# التاريخ: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append("")
+
+    for i, msg in enumerate(messages, 1):
+        sender = _get_sender_name(msg)
+        text = _get_message_text(msg)
+        date_str = msg.date.strftime('%Y-%m-%d %H:%M:%S') if msg.date else '?'
+        lines.append(f"[{i}] {date_str}")
+        lines.append(f"    من: {sender}")
+        lines.append(f"    {text}")
+        lines.append("")
+
+    content = "\n".join(lines).encode('utf-8')
+    bio = io.BytesIO(content)
+    safe_name = chat_input.replace('/', '_').replace('@', '').replace(':', '_')
+    bio.name = f"messages_{safe_name}_{len(messages)}.txt"
+
+    caption = f"📄 آخر {len(messages)} رسالة من {chat_input}"
+    if media_only:
+        caption += " (وسائط فقط)"
+
+    await update.message.reply_document(document=bio, caption=caption)
+    log_event(f"📄 /get save: {len(messages)} messages from {chat_input}")
+
+
+async def _download_and_send_one(update, msg, index):
+    """Download one media and send via bot. Returns 'sent', 'too_big', or 'failed'."""
+    try:
+        data = await USER_CLIENT.download_media(msg, file=bytes)
+        if not data:
+            return 'failed'
+
+        size_mb = len(data) / (1024 * 1024)
+        if len(data) > MAX_MEDIA_BYTES:
+            await update.message.reply_text(
+                f"⚠️ #{index}: {size_mb:.1f}MB > 50MB — تخطّي"
+            )
+            return 'too_big'
+
+        bio = io.BytesIO(data)
+        sender = _get_sender_name(msg)
+        caption = f"#{index} — {sender}"
+        if msg.message:
+            text = msg.message.strip()
+            if len(text) > 200:
+                text = text[:200] + '…'
+            caption += f"\n{text}"
+
+        media_type = type(msg.media).__name__
+
+        if media_type == 'MessageMediaPhoto':
+            bio.name = f"photo_{index}.jpg"
+            if len(data) > MAX_PHOTO_BYTES:
+                await update.message.reply_document(document=bio, caption=caption)
+            else:
+                try:
+                    await update.message.reply_photo(photo=bio, caption=caption)
+                except Exception:
+                    bio.seek(0)
+                    await update.message.reply_document(document=bio, caption=caption)
+
+        elif media_type == 'MessageMediaDocument':
+            doc = getattr(msg.media, 'document', None)
+            mime = (getattr(doc, 'mime_type', '') or '').lower()
+            file_name = f"file_{index}.bin"
+            if doc and doc.attributes:
+                for attr in doc.attributes:
+                    if getattr(attr, 'file_name', None):
+                        file_name = attr.file_name
+                        break
+
+            bio.name = file_name
+
+            if mime.startswith('video/'):
+                await update.message.reply_video(video=bio, caption=caption)
+            elif mime.startswith('image/'):
+                if len(data) > MAX_PHOTO_BYTES:
+                    await update.message.reply_document(document=bio, caption=caption)
+                else:
+                    try:
+                        await update.message.reply_photo(photo=bio, caption=caption)
+                    except Exception:
+                        bio.seek(0)
+                        await update.message.reply_document(document=bio, caption=caption)
+            elif mime.startswith('audio/'):
+                is_voice = False
+                if doc and doc.attributes:
+                    for attr in doc.attributes:
+                        if getattr(attr, 'voice', False):
+                            is_voice = True
+                            break
+                if is_voice:
+                    await update.message.reply_voice(voice=bio, caption=caption)
+                else:
+                    await update.message.reply_audio(audio=bio, caption=caption)
+            else:
+                await update.message.reply_document(document=bio, caption=caption)
+
+        elif media_type == 'MessageMediaWebPage':
+            return 'failed'
+        else:
+            bio.name = f"media_{index}.bin"
+            await update.message.reply_document(document=bio, caption=caption)
+
+        return 'sent'
+    except Exception as e:
+        logger.error(f"Media download error #{index}: {e}")
+        return 'failed'
+
+
+async def _download_media_batch(update, messages, chat_input, also_save_txt=False):
+    media_msgs = [m for m in messages if m.media]
+
+    if not media_msgs:
+        await update.message.reply_text("📭 لا توجد وسائط لتحميلها.")
+        return
+
+    if also_save_txt:
+        await _send_as_txt_file(update, messages, chat_input, True)
+
+    if len(media_msgs) > MAX_DOWNLOAD_COUNT:
+        await update.message.reply_text(
+            f"⚠️ عدد الوسائط {len(media_msgs)} كبير. سيتم تحميل أول {MAX_DOWNLOAD_COUNT}."
+        )
+        media_msgs = media_msgs[:MAX_DOWNLOAD_COUNT]
+
+    await update.message.reply_text(
+        f"⏳ جاري تحميل {len(media_msgs)} وسائط... قد يستغرق بعض الوقت."
+    )
+
+    sent = 0
+    skipped = 0
+    failed = 0
+
+    for i, msg in enumerate(media_msgs, 1):
+        try:
+            result = await _download_and_send_one(update, msg, i)
+            if result == 'sent':
+                sent += 1
+            elif result == 'too_big':
+                skipped += 1
+            else:
+                failed += 1
+        except Exception as e:
+            logger.error(f"Download batch error #{i}: {e}")
+            failed += 1
+        await asyncio.sleep(0.3)
+
+    await update.message.reply_text(
+        f"🏁 اكتمل التحميل:\n"
+        f"✅ أُرسل: {sent}\n"
+        f"⚠️ تخطّي: {skipped}\n"
+        f"❌ فشل: {failed}"
+    )
+    log_event(f"📥 /get download: sent={sent} skipped={skipped} failed={failed} from {chat_input}")
+
+
 async def get_cmd(update, context):
     if not await require_auth(update, context):
         return
@@ -402,25 +600,30 @@ async def get_cmd(update, context):
     if not context.args:
         await update.message.reply_text(
             "❌ الصيغة:\n"
-            "/get <chat> [count] [save] [media]\n\n"
+            "/get <chat> [count] [save] [media] [download]\n\n"
             "أمثلة:\n"
             "/get @group 10\n"
             "/get @group 10 save\n"
             "/get @group 10 media\n"
-            "/get @group 20 save media"
+            "/get @group 10 download\n"
+            "/get @group 5 save download"
         )
         return
 
     args = list(context.args)
     save_mode = False
     media_only = False
+    download_mode = False
 
-    if 'save' in args:
-        save_mode = True
-        args.remove('save')
-    if 'media' in args:
-        media_only = True
-        args.remove('media')
+    for flag in ('save', 'media', 'download'):
+        while flag in args:
+            args.remove(flag)
+            if flag == 'save':
+                save_mode = True
+            elif flag == 'media':
+                media_only = True
+            elif flag == 'download':
+                download_mode = True
 
     if not args:
         await update.message.reply_text("❌ يجب تحديد المحادثة.")
@@ -450,87 +653,21 @@ async def get_cmd(update, context):
         await update.message.reply_text(f"❌ خطأ في جلب الرسائل: {e}")
         return
 
-    if media_only:
+    if media_only or download_mode:
         messages = [m for m in messages if m.media]
-        if not messages:
-            await update.message.reply_text("📭 لا توجد رسائل وسائط في هذه الدفعة.")
-            return
 
     if not messages:
-        await update.message.reply_text("📭 لا توجد رسائل في هذه المحادثة.")
+        await update.message.reply_text("📭 لا توجد رسائل مطابقة.")
         return
 
-    # عكس الترتيب ليصبح زمنيًا (الأقدم أولاً)
     messages = list(reversed(messages))
 
-    # === وضع الحفظ في ملف ===
-    if save_mode:
-        lines = [f"# آخر {len(messages)} رسالة من {chat_input}"]
-        if media_only:
-            lines.append("# وسائط فقط")
-        lines.append(f"# التاريخ: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        lines.append("")
-
-        for i, msg in enumerate(messages, 1):
-            sender = _get_sender_name(msg)
-            text = _get_message_text(msg)
-            date_str = msg.date.strftime('%Y-%m-%d %H:%M:%S') if msg.date else '?'
-            lines.append(f"[{i}] {date_str}")
-            lines.append(f"    من: {sender}")
-            lines.append(f"    {text}")
-            lines.append("")
-
-        content = "\n".join(lines).encode('utf-8')
-        bio = io.BytesIO(content)
-        safe_name = chat_input.replace('/', '_').replace('@', '').replace(':', '_')
-        bio.name = f"messages_{safe_name}_{len(messages)}.txt"
-
-        caption = f"📄 آخر {len(messages)} رسالة من {chat_input}"
-        if media_only:
-            caption += " (وسائط فقط)"
-
-        await update.message.reply_document(document=bio, caption=caption)
-        log_event(f"📄 /get save: {len(messages)} messages from {chat_input}")
-        return
-
-    # === الوضع النصي ===
-    MAX_LEN = 4000
-    header = f"📬 آخر {len(messages)} رسالة من {chat_input}"
-    if media_only:
-        header += " (وسائط فقط)"
-    header += ":"
-
-    def build_lines(per_msg_limit: int):
-        lines = [header, ""]
-        for i, msg in enumerate(messages, 1):
-            sender = _get_sender_name(msg)
-            text = _get_message_text(msg)
-            if len(text) > per_msg_limit:
-                text = text[:per_msg_limit] + '…'
-            lines.append(f"{i}. {sender}: {text}")
-        return lines
-
-    # تقليص تدريجي حتى تناسب رسالة واحدة
-    for limit in (500, 300, 200, 150, 100, 60, 40, 20):
-        result = "\n".join(build_lines(limit))
-        if len(result) <= MAX_LEN:
-            await update.message.reply_text(result)
-            return
-
-    # حتى بعد أقصى تقليص لم تناسب — إرسال على أجزاء
-    await update.message.reply_text("⚠️ عدد كبير جدًا، سيتم الإرسال على أجزاء.")
-
-    lines = build_lines(40)
-    chunk = ""
-    for line in lines:
-        if len(chunk) + len(line) + 1 > MAX_LEN:
-            if chunk:
-                await update.message.reply_text(chunk)
-            chunk = line
-        else:
-            chunk = (chunk + "\n" + line) if chunk else line
-    if chunk:
-        await update.message.reply_text(chunk)
+    if download_mode:
+        await _download_media_batch(update, messages, chat_input, also_save_txt=save_mode)
+    elif save_mode:
+        await _send_as_txt_file(update, messages, chat_input, media_only)
+    else:
+        await _send_as_text(update, messages, chat_input, media_only)
 
 
 async def tasks_cmd(update, context):
