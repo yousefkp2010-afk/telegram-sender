@@ -45,11 +45,30 @@ MAX_MEDIA_BYTES = 50 * 1024 * 1024
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_DOWNLOAD_COUNT = 30
 
+# === كشف رسائل "جاري المعالجة" ===
 PROCESSING_KEYWORDS = [
-    'processing', 'thinking', 'loading', 'please wait', 'hold on',
-    'generating', 'one moment', 'working on it',
+    'processing', 'thinking', 'generating', 'creating', 'drawing',
+    'rendering', 'crafting', 'composing', 'building', 'loading',
+    'please wait', 'hold on', 'one moment', 'working on it', 'working',
+    'got it', 'sure thing', 'on it', 'starting to', 'beginning to',
+    'let me', "i'll", 'i will', "i'm going to", 'i am going to',
     'جاري', 'انتظر', 'الانتظار', 'لحظة', 'تفكير', 'معالجة',
+    'إنشاء', 'توليد', 'رسم', 'تحضير', 'إعداد',
 ]
+
+PROCESSING_EMOJIS = [
+    '🎨', '🖌️', '🖼️', '⏳', '⌛', '🔄', '⚙️', '✍️', '✏️',
+    '🛠️', '🔨', '📝', '💭', '🤔', '👨‍🎨', '🎭', '🎬',
+]
+
+SUBSTANTIVE_MARKERS = [
+    "here's", "here is", "here are", "this is", "that's",
+    "your image", "your photo", "your video", "your file",
+    "the image", "the photo", "the video",
+    "final", "result", "answer", "done!",
+    "هذه", "هذا", "الصورة", "النتيجة", "الجواب", "تم",
+]
+
 ACTIVE_SENDGETS: set[tuple] = set()
 
 
@@ -269,7 +288,7 @@ async def help_cmd(update, context):
         "/help — هذه القائمة\n\n"
         "📝 أمثلة /sendget:\n"
         "/sendget @DeepSeek_bot | ما هو 2+2؟\n"
-        "/sendget @bot timeout=120s | سؤال طويل\n"
+        "/sendget @ImageBot timeout=120s | ارسم قطة\n"
         "/ask @bot | سؤال سريع"
     )
 
@@ -330,9 +349,7 @@ async def send_cmd(update, context):
     rest = text[first_space + 1:].strip() if first_space != -1 else ''
 
     if '|' not in rest:
-        await update.message.reply_text(
-            "❌ الصيغة:\n/send <chat> <schedule> | <message>"
-        )
+        await update.message.reply_text("❌ الصيغة:\n/send <chat> <schedule> | <message>")
         return
 
     left, message = rest.split('|', 1)
@@ -653,21 +670,70 @@ async def get_cmd(update, context):
         await _send_as_text(update, messages, chat_input, media_only)
 
 
-# === /sendget helpers ===
+# === /sendget ===
 def looks_like_processing(text: str) -> bool:
-    if not text or len(text) > 100:
+    """يحدّد إن كانت الرسالة إشارة 'جاري المعالجة' (يجب الانتظار أكثر)."""
+    if not text:
         return False
-    tl = text.lower()
-    return any(kw in tl for kw in PROCESSING_KEYWORDS)
+    stripped = text.strip()
+    if len(stripped) > 150:
+        return False
+
+    lower = stripped.lower()
+
+    # وجود علامة "نتيجة نهائية" يُلغي اعتبارها معالجة
+    for marker in SUBSTANTIVE_MARKERS:
+        if marker in lower:
+            return False
+
+    # كلمات مفتاحية للمعالجة
+    for kw in PROCESSING_KEYWORDS:
+        if kw in lower:
+            return True
+
+    # ينتهي بنقاط ثلاث (غالبًا "المزيد قادم")
+    if (stripped.endswith('...') or stripped.endswith('…')) and len(stripped) < 100:
+        return True
+
+    # إيموجي معالجة + نص قصير
+    if len(stripped) < 50:
+        for emoji in PROCESSING_EMOJIS:
+            if emoji in stripped:
+                return True
+
+    return False
 
 
-async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=4.0, progress_callback=None):
+def classify_message(msg) -> str:
+    """يعيد 'processing' أو 'substantive'."""
+    text = msg.message or ''
+    if msg.media:
+        return 'substantive'
+    if text and looks_like_processing(text):
+        return 'processing'
+    return 'substantive'
+
+
+async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
+                                progress_callback=None):
+    """
+    جمع ردود البوت بعد إرسال رسالة.
+
+    - رسائل 'المعالجة' لا تُنهي الانتظار
+    - ينتظر حتى timeout أو (وجود رد نهائي + هدوء quiet_period)
+    - يفحص التعديلات على الرسائل دوريًا
+    """
     responses = []
     start = asyncio.get_event_loop().time()
     last_received = None
     last_id = sent_id
-    has_substantive = False
     last_progress = start
+    last_refresh = start
+
+    substantive_ids: set[int] = set()
+    processing_ids: set[int] = set()
+
+    REFRESH_INTERVAL = 10.0
 
     while True:
         now = asyncio.get_event_loop().time()
@@ -676,35 +742,84 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=4.0,
         if elapsed > timeout:
             break
 
-        if has_substantive and last_received and (now - last_received) > quiet_period:
-            break
+        # === قرار الخروج ===
+        if last_received:
+            time_since_last = now - last_received
 
-        if progress_callback and not has_substantive and now - last_progress > 15:
+            if substantive_ids and not processing_ids:
+                # لدينا رد نهائي فقط — اخرج بعد الهدوء
+                if time_since_last > quiet_period:
+                    break
+
+            elif substantive_ids and processing_ids:
+                # لدينا الاثنان — اخرج إذا كانت آخر رسالة نهائية ومرّت فترة الهدوء
+                latest_id = max(substantive_ids | processing_ids)
+                if latest_id in substantive_ids and time_since_last > quiet_period:
+                    break
+                # إذا كانت آخر رسالة "معالجة"، ابقَ منتظرًا أكثر
+                elif time_since_last > 20.0:
+                    break
+
+            # إذا كانت كل الرسائل "معالجة" فقط — ابقَ منتظرًا حتى timeout
+            # (لا يوجد شرط خروج هنا)
+
+        # === تحديثات التقدم ===
+        if progress_callback and not substantive_ids and now - last_progress > 15:
             try:
                 await progress_callback(elapsed)
             except Exception:
                 pass
             last_progress = now
 
+        # === فحص الرسائل الجديدة ===
         try:
             new_msgs = await USER_CLIENT.get_messages(entity, min_id=last_id, limit=10)
             new_msgs = [m for m in new_msgs if not m.out and m.id > last_id]
             if new_msgs:
                 new_msgs.sort(key=lambda m: m.id)
-                responses.extend(new_msgs)
+                for m in new_msgs:
+                    responses.append(m)
+                    c = classify_message(m)
+                    if c == 'processing':
+                        processing_ids.add(m.id)
+                        substantive_ids.discard(m.id)
+                    else:
+                        substantive_ids.add(m.id)
+                        processing_ids.discard(m.id)
                 last_id = new_msgs[-1].id
                 last_received = now
-                for m in new_msgs:
-                    text = m.message or ''
-                    if m.media or (text and not looks_like_processing(text)):
-                        has_substantive = True
-                        break
         except Exception as e:
             logger.error(f"Poll error: {e}")
 
+        # === فحص دوري للتعديلات (بعض البوتات تعدّل رسالة 'المعالجة' لتصبح الرد) ===
+        if responses and now - last_refresh > REFRESH_INTERVAL:
+            try:
+                ids = [m.id for m in responses]
+                fresh = await USER_CLIENT.get_messages(entity, ids=ids)
+                if fresh:
+                    if not isinstance(fresh, list):
+                        fresh = [fresh]
+                    fresh = [m for m in fresh if m is not None]
+                    fresh.sort(key=lambda m: m.id)
+                    if fresh:
+                        responses = fresh
+                        # إعادة التصنيف بعد التعديل
+                        substantive_ids.clear()
+                        processing_ids.clear()
+                        for m in fresh:
+                            c = classify_message(m)
+                            if c == 'processing':
+                                processing_ids.add(m.id)
+                            else:
+                                substantive_ids.add(m.id)
+            except Exception as e:
+                logger.error(f"Refresh error: {e}")
+            last_refresh = now
+
         await asyncio.sleep(0.5)
 
-    if responses and has_substantive:
+    # === تحديث نهائي للرسائل (للتعديلات) ===
+    if responses:
         try:
             ids = [m.id for m in responses]
             fresh = await USER_CLIENT.get_messages(entity, ids=ids)
@@ -716,9 +831,19 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=4.0,
                 if fresh:
                     responses = fresh
         except Exception as e:
-            logger.error(f"Refresh error: {e}")
+            logger.error(f"Final refresh error: {e}")
 
-    return responses
+    # === تصنيف نهائي ===
+    substantive = []
+    processing = []
+    for m in responses:
+        c = classify_message(m)
+        if c == 'processing':
+            processing.append(m)
+        else:
+            substantive.append(m)
+
+    return {'all': responses, 'substantive': substantive, 'processing': processing}
 
 
 async def sendget_cmd(update, context):
@@ -734,11 +859,7 @@ async def sendget_cmd(update, context):
 
     if '|' not in rest:
         await update.message.reply_text(
-            "❌ الصيغة:\n"
-            "/sendget <chat> [timeout=60s] | <message>\n\n"
-            "أمثلة:\n"
-            "/sendget @DeepSeek_bot | ما هو 2+2؟\n"
-            "/sendget @bot timeout=120s | سؤال"
+            "❌ الصيغة:\n/sendget <chat> [timeout=60s] | <message>"
         )
         return
 
@@ -766,7 +887,7 @@ async def sendget_cmd(update, context):
                 await update.message.reply_text(f"❌ timeout غير صحيح: {e}")
                 return
         else:
-            await update.message.reply_text(f"❌ معامل غير معروف: {p}\nاستخدم timeout=30s.")
+            await update.message.reply_text(f"❌ معامل غير معروف: {p}")
             return
 
     key = (update.effective_user.id, chat_input)
@@ -809,8 +930,8 @@ async def sendget_cmd(update, context):
             except Exception:
                 pass
 
-        responses = await collect_bot_responses(
-            entity, sent.id, timeout=timeout, quiet_period=4.0,
+        result = await collect_bot_responses(
+            entity, sent.id, timeout=timeout, quiet_period=5.0,
             progress_callback=on_progress
         )
 
@@ -819,7 +940,11 @@ async def sendget_cmd(update, context):
         except Exception:
             pass
 
-        if not responses:
+        substantive = result['substantive']
+        processing = result['processing']
+
+        # === حالة 1: لا شيء ===
+        if not substantive and not processing:
             STATS['sendget_fail'] += 1
             await update.message.reply_text(
                 f"⏱️ انتهى الوقت ({int(timeout)}s) بدون رد من {chat_input}.\n\n"
@@ -831,12 +956,38 @@ async def sendget_cmd(update, context):
             log_event(f"⏱️ /sendget: no response from {chat_input}")
             return
 
-        text_responses = [m for m in responses if not m.media and m.message]
-        media_responses = [m for m in responses if m.media]
+        # === حالة 2: معالجة فقط (البوت توقف عند "جاري المعالجة") ===
+        if not substantive and processing:
+            STATS['sendget_fail'] += 1
+            await update.message.reply_text(
+                f"⚠️ البوت ردّ برسالة 'جاري المعالجة' لكن لم يُرسل نتيجة نهائية خلال {int(timeout)}s.\n\n"
+                f"📩 رسائل المعالجة المستلمة ({len(processing)}):"
+            )
+            for m in processing:
+                try:
+                    await update.message.reply_text(f"• {m.message}")
+                except Exception:
+                    pass
+            await update.message.reply_text(
+                f"\n💡 جرّب timeout أطول:\n"
+                f"/sendget {chat_input} timeout=180s | ..."
+            )
+            log_event(f"⚠️ /sendget: only processing from {chat_input} ({len(processing)})")
+            return
+
+        # === حالة 3: يوجد رد نهائي ===
+        summary_parts = []
+        if processing:
+            summary_parts.append(f"{len(processing)} معالجة")
+        summary_parts.append(f"{len(substantive)} نهائي")
+        summary = "، ".join(summary_parts)
 
         await update.message.reply_text(
-            f"📥 استُلم {len(responses)} رد من {chat_input}:"
+            f"📥 استُلم رد من {chat_input} ({summary}):"
         )
+
+        text_responses = [m for m in substantive if not m.media and m.message]
+        media_responses = [m for m in substantive if m.media]
 
         total = len(text_responses)
         for i, msg in enumerate(text_responses, 1):
@@ -867,7 +1018,7 @@ async def sendget_cmd(update, context):
                 await asyncio.sleep(0.3)
 
         STATS['sendget_ok'] += 1
-        log_event(f"✅ /sendget: {len(responses)} responses from {chat_input}")
+        log_event(f"✅ /sendget: {len(substantive)} substantive from {chat_input}")
 
     finally:
         ACTIVE_SENDGETS.discard(key)
