@@ -3,6 +3,7 @@ import io
 import logging
 import os
 import re
+import time
 from datetime import datetime
 
 from aiohttp import web
@@ -46,13 +47,17 @@ STATS = {
     'superask_ok': 0, 'superask_fail': 0,
 }
 
+# === آخر /superask (للوصول الكامل عبر /superask_full) ===
+LAST_SUPERASK: dict | None = None
+
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_DOWNLOAD_COUNT = 30
 
 SOURCE_TIMEOUT = 150.0
 MERGER_TIMEOUT = 240.0
-MERGER_PROMPT_MAX = 3500
+MERGER_PROMPT_MAX = 3800
+PREVIEW_LEN = 400
 
 PROCESSING_KEYWORDS = [
     'processing', 'thinking', 'generating', 'creating', 'drawing',
@@ -281,17 +286,15 @@ async def help_cmd(update, context):
         "📋 الأوامر:\n\n"
         "/send <chat> <schedule> | <message> — إرسال رسالة\n"
         "/sendget <chat> [timeout=60s] | <message> — إرسال وانتظار الرد\n"
-        "/superask @bot1 & @bot2 then @merger : <message> — دمج آراء عدة بوتات\n"
+        "/superask @b1 & @b2 then @merger : <msg> — دمج آراء عدة بوتات\n"
+        "/superask_full — عرض آخر /superask بالتفصيل الكامل\n"
         "/ask — اسم بديل لـ /sendget\n"
         "/get <chat> [count] [save] [media] [download] — جلب الرسائل\n"
         "/tasks / /cancel / /stats / /log / /status / /whoami / /logout / /help\n\n"
-        "📝 أمثلة /sendget:\n"
-        "/sendget @DeepSeek_bot | ما هو 2+2؟\n"
-        "/sendget @ImageBot timeout=120s | ارسم قطة\n\n"
         "📝 أمثلة /superask:\n"
-        "/superask @DeepSeek_bot & @ChatGPT_bot then @Gemini_bot : ما هو 2+2؟\n"
-        "/superask @bot1 & @bot2 & @bot3 then @merger : سؤال معقد\n\n"
-        "⚠️ /superask: نص فقط، للأسئلة المعقدة (أوقات طويلة: مصدر 150s، دمج 240s)"
+        "/superask @bot1 & @bot2 then @bot3 : سؤال معقد\n"
+        "/superask @DeepSeek_bot & @ChatGPT_bot then @Gemini_bot : ما هو 2+2؟\n\n"
+        "⚠️ /superask: نص فقط (مصدر 150s، دمج 240s)"
     )
 
 
@@ -820,7 +823,6 @@ async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=5.0,
 
 
 async def run_single_ask(entity, chat_name, message, timeout, progress_callback=None):
-    """Send one message and collect responses. Returns dict."""
     try:
         sent = await USER_CLIENT.send_message(entity, message)
     except FloodWaitError as e:
@@ -992,16 +994,22 @@ async def sendget_cmd(update, context):
 
 # === /superask ===
 def build_merger_prompt(original_message: str, source_responses: list[tuple[str, str]]) -> str:
+    """
+    برومبت صارم: احتفظ بكل شيء، لا تُضف كثيرًا.
+    """
     header = (
         "لدي سؤال وآراء من عدة نماذج ذكاء اصطناعي.\n"
-        "رجاءً اختر أفضل إجابة أو ادمج الإجابات في جواب واحد نهائي عالي الجودة.\n\n"
+        "مهمتك: دمج هذه الآراء في جواب واحد نهائي عالي الجودة.\n\n"
     )
     footer = (
-        "\n═══ المطلوب ═══\n"
-        "1. قارن الإجابات بعناية\n"
-        "2. اختر الأفضل أو ادمجها\n"
-        "3. أعطني الإجابة النهائية مباشرة (بدون شرح)\n"
-        "4. صحح أي أخطاء في الإجابات\n"
+        "\n═══ التعليمات الصارمة ═══\n"
+        "1. احتفظ بكل نقطة فريدة وردت في أي إجابة — لا تحذف معلومة مهمة\n"
+        "2. إن تعارضت الإجابات، اختر الأصح وصحح الأخطاء\n"
+        "3. نظّم الإجابة النهائية بشكل منطقي وسلس\n"
+        "4. ⚠️ مهم جدًا: لا تكتب جوابًا جديدًا من عندك — مهمتك الدمج لا الإضافة\n"
+        "5. يمكنك إضافة تعليق قصير جدًا (سطر أو سطرين كحد أقصى) إن رأيت ضرورة\n"
+        "6. الإجابة النهائية يجب أن تكون بحجم مشابه للإجابات المصدرية (لا أطول بكثير)\n"
+        "7. أعطني الإجابة النهائية مباشرة بدون مقدمات أو شرح\n"
     )
 
     question_block = f"═══ السؤال ═══\n{original_message}\n\n"
@@ -1034,6 +1042,8 @@ def build_merger_prompt(original_message: str, source_responses: list[tuple[str,
 
 
 async def superask_cmd(update, context):
+    global LAST_SUPERASK
+
     if not await require_auth(update, context):
         return
     if not USER_CLIENT or not await USER_CLIENT.is_user_authorized():
@@ -1044,7 +1054,6 @@ async def superask_cmd(update, context):
     first_space = text.find(' ')
     rest = text[first_space + 1:].strip() if first_space != -1 else ''
 
-    # Split message part
     if ' : ' in rest:
         left, message = rest.split(' : ', 1)
     elif ':' in rest:
@@ -1098,8 +1107,9 @@ async def superask_cmd(update, context):
         return
 
     ACTIVE_SENDGETS.add(key)
+    start_time = time.time()
     try:
-        # Resolve all bots
+        # Resolve bots
         source_entities = []
         for bot in source_bots:
             try:
@@ -1117,17 +1127,36 @@ async def superask_cmd(update, context):
 
         status_msg = await update.message.reply_text(
             f"🚀 /superask\n"
-            f"📤 إرسال إلى {len(source_bots)} بوت بالتوازي...\n"
-            f"⏳ ثم دمج عبر {merger_bot}\n"
-            f"(قد يستغرق حتى {int(SOURCE_TIMEOUT + MERGER_TIMEOUT)} ثانية)"
+            f"📡 المصادر ({len(source_bots)}): {', '.join(source_bots)}\n"
+            f"🧠 الدمج عبر: {merger_bot}\n"
+            f"⏳ جاري الإرسال..."
         )
 
-        # Send to all sources in parallel
-        async def ask_source(name, entity):
-            return await run_single_ask(entity, name, message, SOURCE_TIMEOUT)
+        # Ask all sources in parallel with live status
+        completed_bots = []
+        all_bot_names = [b for b, _ in source_entities]
+
+        async def ask_source_with_status(name, entity):
+            result = await run_single_ask(entity, name, message, SOURCE_TIMEOUT)
+            completed_bots.append(name)
+            remaining = [b for b in all_bot_names if b not in completed_bots]
+            try:
+                status_lines = [
+                    "🚀 /superask",
+                    f"📡 المصادر: {len(completed_bots)}/{len(source_bots)}",
+                    f"✅ تم: {', '.join(completed_bots)}",
+                ]
+                if remaining:
+                    status_lines.append(f"⏳ ينتظر: {', '.join(remaining)}")
+                else:
+                    status_lines.append("⏳ جاري التحضير للدمج...")
+                await status_msg.edit_text("\n".join(status_lines))
+            except Exception:
+                pass
+            return result
 
         results = await asyncio.gather(
-            *[ask_source(name, entity) for name, entity in source_entities],
+            *[ask_source_with_status(name, entity) for name, entity in source_entities],
             return_exceptions=True
         )
 
@@ -1173,13 +1202,13 @@ async def superask_cmd(update, context):
             log_event(f"❌ /superask: only {len(responses_for_merge)} responses")
             return
 
-        # Build merger prompt
+        # Build prompt and send to merger
         merger_prompt = build_merger_prompt(message, responses_for_merge)
 
         try:
             await status_msg.edit_text(
                 f"✅ استُلمت {len(responses_for_merge)} إجابة\n"
-                f"⏳ إرسال إلى {merger_bot} للدمج (وقت أقصى: {int(MERGER_TIMEOUT)}s)..."
+                f"⏳ إرسال إلى {merger_bot} للدمج (أقصى: {int(MERGER_TIMEOUT)}s)..."
             )
         except Exception:
             pass
@@ -1213,6 +1242,23 @@ async def superask_cmd(update, context):
             return
 
         final_answer = "\n".join(merger_texts)
+        elapsed = time.time() - start_time
+
+        # Detect over-addition
+        total_source_chars = sum(len(r) for _, r in responses_for_merge)
+        merger_chars = len(final_answer)
+        over_added = merger_chars > total_source_chars * 1.1
+
+        # Save for /superask_full
+        LAST_SUPERASK = {
+            'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'question': message,
+            'sources': responses_for_merge,
+            'merger': merger_bot,
+            'final': final_answer,
+            'elapsed': elapsed,
+            'failed': [b for b, _ in per_bot_failed],
+        }
 
         try:
             await status_msg.delete()
@@ -1221,21 +1267,35 @@ async def superask_cmd(update, context):
 
         # Summary
         await update.message.reply_text(
-            f"✅ اكتمل /superask\n"
+            f"✅ اكتمل /superask في {elapsed:.1f}ث\n"
             f"📥 استُلمت {len(responses_for_merge)} إجابة\n"
-            f"🧠 تم الدمج عبر: {merger_bot}"
+            f"🧠 تم الدمج عبر: {merger_bot}\n"
+            f"📊 حجم الدمج: {merger_chars} حرف / المصادر: {total_source_chars} حرف"
         )
+
+        if over_added:
+            await update.message.reply_text(
+                f"⚠️ الرد المدمج أطول من المصادر بنسبة {(merger_chars/total_source_chars - 1)*100:.0f}% — "
+                f"قد يكون أضاف محتوى."
+            )
 
         if per_bot_failed:
             await update.message.reply_text(
                 f"⚠️ مصادر فشلت: {', '.join([b for b, _ in per_bot_failed])}"
             )
 
-        # Source previews
+        # Source previews with char counts
         for bot_name, resp in responses_for_merge:
-            preview = resp[:400] + '…' if len(resp) > 400 else resp
+            if len(resp) > PREVIEW_LEN:
+                preview = resp[:PREVIEW_LEN] + (
+                    f"\n…\n[كامل: {len(resp)} حرف — استخدم /superask_full]"
+                )
+            else:
+                preview = resp
             try:
-                await update.message.reply_text(f"💬 من {bot_name}:\n{preview}")
+                await update.message.reply_text(
+                    f"💬 من {bot_name} ({len(resp)} حرف):\n{preview}"
+                )
             except Exception:
                 pass
             await asyncio.sleep(0.3)
@@ -1250,10 +1310,68 @@ async def superask_cmd(update, context):
                 await asyncio.sleep(0.3)
 
         STATS['superask_ok'] += 1
-        log_event(f"✅ /superask: {len(responses_for_merge)} sources → {merger_bot}")
+        log_event(
+            f"✅ /superask: {len(responses_for_merge)} sources → {merger_bot} "
+            f"({elapsed:.1f}s)"
+        )
 
     finally:
         ACTIVE_SENDGETS.discard(key)
+
+
+async def superask_full_cmd(update, context):
+    """عرض آخر /superask بالتفصيل الكامل."""
+    if not await require_auth(update, context):
+        return
+
+    if LAST_SUPERASK is None:
+        await update.message.reply_text(
+            "📋 لا يوجد /superask سابق.\n"
+            "استخدم /superask أولًا."
+        )
+        return
+
+    data = LAST_SUPERASK
+
+    header = (
+        f"📋 آخر /superask\n"
+        f"⏰ {data['timestamp']}\n"
+        f"⏱️ استغرق: {data['elapsed']:.1f}ث\n"
+        f"🧠 الدمج عبر: {data['merger']}\n"
+    )
+    if data.get('failed'):
+        header += f"⚠️ مصادر فشلت: {', '.join(data['failed'])}\n"
+
+    await update.message.reply_text(header)
+
+    # Question
+    q = data['question']
+    await update.message.reply_text(f"❓ السؤال:\n{q}")
+
+    # Sources - full text
+    for bot_name, resp in data['sources']:
+        await update.message.reply_text(
+            f"━━━ 💬 {bot_name} ({len(resp)} حرف) ━━━"
+        )
+        if len(resp) <= 4000:
+            await update.message.reply_text(resp)
+        else:
+            for i in range(0, len(resp), 4000):
+                await update.message.reply_text(resp[i:i + 4000])
+                await asyncio.sleep(0.3)
+        await asyncio.sleep(0.3)
+
+    # Final
+    final = data['final']
+    await update.message.reply_text(
+        f"━━━ 🎯 الإجابة النهائية ({len(final)} حرف) ━━━"
+    )
+    if len(final) <= 4000:
+        await update.message.reply_text(final)
+    else:
+        for i in range(0, len(final), 4000):
+            await update.message.reply_text(final[i:i + 4000])
+            await asyncio.sleep(0.3)
 
 
 async def tasks_cmd(update, context):
@@ -1396,6 +1514,7 @@ async def main():
     application.add_handler(CommandHandler("send", send_cmd))
     application.add_handler(CommandHandler("sendget", sendget_cmd))
     application.add_handler(CommandHandler("superask", superask_cmd))
+    application.add_handler(CommandHandler("superask_full", superask_full_cmd))
     application.add_handler(CommandHandler("ask", sendget_cmd))
     application.add_handler(CommandHandler("get", get_cmd))
     application.add_handler(CommandHandler("tasks", tasks_cmd))
