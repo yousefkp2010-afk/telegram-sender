@@ -39,11 +39,18 @@ TASKS: dict[str, 'Task'] = {}
 TASK_COUNTER = 0
 EVENT_LOG: list[dict] = []
 MAX_LOG = 100
-STATS = {'total_sent': 0, 'total_failed': 0}
+STATS = {'total_sent': 0, 'total_failed': 0, 'sendget_ok': 0, 'sendget_fail': 0}
 
-MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 50 MB — حد البوت
-MAX_PHOTO_BYTES = 10 * 1024 * 1024  # 10 MB — حد الصور
+MAX_MEDIA_BYTES = 50 * 1024 * 1024
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_DOWNLOAD_COUNT = 30
+
+PROCESSING_KEYWORDS = [
+    'processing', 'thinking', 'loading', 'please wait', 'hold on',
+    'generating', 'one moment', 'working on it',
+    'جاري', 'انتظر', 'الانتظار', 'لحظة', 'تفكير', 'معالجة',
+]
+ACTIVE_SENDGETS: set[tuple] = set()
 
 
 class Task:
@@ -119,19 +126,19 @@ def parse_schedule(parts: list[str]) -> tuple:
         return ('once', 0.0, 0.0, 1)
     if first == 'once':
         if len(parts) < 2:
-            raise ValueError("once يحتاج مدة (مثال: once 1h)")
+            raise ValueError("once يحتاج مدة")
         delay = parse_duration(parts[1])
         return ('once', 0.0, delay, 1)
     if first == 'every':
         if len(parts) < 2:
-            raise ValueError("every يحتاج فاصلًا (مثال: every 2m)")
+            raise ValueError("every يحتاج فاصلًا")
         interval = parse_duration(parts[1])
         count = None
         if len(parts) >= 3:
             try:
                 count = int(parts[2])
                 if count < 1:
-                    raise ValueError("العدد يجب أن يكون >= 1")
+                    raise ValueError
             except ValueError:
                 raise ValueError(f"عدد غير صحيح: {parts[2]}")
         return ('every', interval, 0.0, count)
@@ -249,6 +256,8 @@ async def help_cmd(update, context):
     await update.message.reply_text(
         "📋 الأوامر:\n\n"
         "/send <chat> <schedule> | <message> — إرسال رسالة\n"
+        "/sendget <chat> [timeout=60s] | <message> — إرسال وانتظار الرد\n"
+        "/ask — اسم بديل لـ /sendget\n"
         "/get <chat> [count] [save] [media] [download] — جلب الرسائل\n"
         "/tasks — عرض المهام النشطة\n"
         "/cancel <id|all> — إلغاء مهمة\n"
@@ -258,13 +267,10 @@ async def help_cmd(update, context):
         "/whoami — معلومات حسابك\n"
         "/logout — خروج من البوت\n"
         "/help — هذه القائمة\n\n"
-        "📝 أمثلة /get:\n"
-        "/get @group 10 — آخر 10 رسائل نصية\n"
-        "/get @group 10 save — حفظ في ملف .txt\n"
-        "/get @group 10 media — الرسائل التي بها وسائط فقط\n"
-        "/get @group 10 download — تنزيل الوسائط فعليًا\n"
-        "/get @group 5 download — تنزيل آخر 5 وسائط\n"
-        "/get @group 10 save download — ملف .txt + تنزيل الوسائط"
+        "📝 أمثلة /sendget:\n"
+        "/sendget @DeepSeek_bot | ما هو 2+2؟\n"
+        "/sendget @bot timeout=120s | سؤال طويل\n"
+        "/ask @bot | سؤال سريع"
     )
 
 
@@ -325,8 +331,7 @@ async def send_cmd(update, context):
 
     if '|' not in rest:
         await update.message.reply_text(
-            "❌ الصيغة:\n/send <chat> <schedule> | <message>\n\n"
-            "استخدم /help للأمثلة."
+            "❌ الصيغة:\n/send <chat> <schedule> | <message>"
         )
         return
 
@@ -365,9 +370,7 @@ async def send_cmd(update, context):
     task.asyncio_task = asyncio.create_task(_run_task(task))
 
     await update.message.reply_text(
-        f"✅ المهمة #{tid}\n"
-        f"📤 {desc}\n"
-        f"🎯 إلى: {chat}\n\n"
+        f"✅ المهمة #{tid}\n📤 {desc}\n🎯 إلى: {chat}\n\n"
         f"استخدم /tasks للمتابعة، /cancel {tid} للإلغاء."
     )
 
@@ -459,7 +462,6 @@ async def _send_as_txt_file(update, messages, chat_input, media_only):
 
 
 async def _download_and_send_one(update, msg, index):
-    """Download one media and send via bot. Returns 'sent', 'too_big', or 'failed'."""
     try:
         data = await USER_CLIENT.download_media(msg, file=bytes)
         if not data:
@@ -503,7 +505,6 @@ async def _download_and_send_one(update, msg, index):
                     if getattr(attr, 'file_name', None):
                         file_name = attr.file_name
                         break
-
             bio.name = file_name
 
             if mime.startswith('video/'):
@@ -530,7 +531,6 @@ async def _download_and_send_one(update, msg, index):
                     await update.message.reply_audio(audio=bio, caption=caption)
             else:
                 await update.message.reply_document(document=bio, caption=caption)
-
         elif media_type == 'MessageMediaWebPage':
             return 'failed'
         else:
@@ -545,7 +545,6 @@ async def _download_and_send_one(update, msg, index):
 
 async def _download_media_batch(update, messages, chat_input, also_save_txt=False):
     media_msgs = [m for m in messages if m.media]
-
     if not media_msgs:
         await update.message.reply_text("📭 لا توجد وسائط لتحميلها.")
         return
@@ -560,13 +559,10 @@ async def _download_media_batch(update, messages, chat_input, also_save_txt=Fals
         media_msgs = media_msgs[:MAX_DOWNLOAD_COUNT]
 
     await update.message.reply_text(
-        f"⏳ جاري تحميل {len(media_msgs)} وسائط... قد يستغرق بعض الوقت."
+        f"⏳ جاري تحميل {len(media_msgs)} وسائط..."
     )
 
-    sent = 0
-    skipped = 0
-    failed = 0
-
+    sent = skipped = failed = 0
     for i, msg in enumerate(media_msgs, 1):
         try:
             result = await _download_and_send_one(update, msg, i)
@@ -582,10 +578,7 @@ async def _download_media_batch(update, messages, chat_input, also_save_txt=Fals
         await asyncio.sleep(0.3)
 
     await update.message.reply_text(
-        f"🏁 اكتمل التحميل:\n"
-        f"✅ أُرسل: {sent}\n"
-        f"⚠️ تخطّي: {skipped}\n"
-        f"❌ فشل: {failed}"
+        f"🏁 اكتمل التحميل:\n✅ أُرسل: {sent}\n⚠️ تخطّي: {skipped}\n❌ فشل: {failed}"
     )
     log_event(f"📥 /get download: sent={sent} skipped={skipped} failed={failed} from {chat_input}")
 
@@ -599,21 +592,12 @@ async def get_cmd(update, context):
 
     if not context.args:
         await update.message.reply_text(
-            "❌ الصيغة:\n"
-            "/get <chat> [count] [save] [media] [download]\n\n"
-            "أمثلة:\n"
-            "/get @group 10\n"
-            "/get @group 10 save\n"
-            "/get @group 10 media\n"
-            "/get @group 10 download\n"
-            "/get @group 5 save download"
+            "❌ الصيغة: /get <chat> [count] [save] [media] [download]"
         )
         return
 
     args = list(context.args)
-    save_mode = False
-    media_only = False
-    download_mode = False
+    save_mode = media_only = download_mode = False
 
     for flag in ('save', 'media', 'download'):
         while flag in args:
@@ -631,14 +615,13 @@ async def get_cmd(update, context):
 
     chat_input = args[0]
     count = 10
-
     if len(args) >= 2:
         try:
             count = int(args[1])
             if count < 1 or count > 100:
                 raise ValueError
         except ValueError:
-            await update.message.reply_text("❌ العدد يجب أن يكون رقمًا بين 1 و 100.")
+            await update.message.reply_text("❌ العدد 1-100.")
             return
 
     try:
@@ -650,7 +633,7 @@ async def get_cmd(update, context):
     try:
         messages = await USER_CLIENT.get_messages(entity, limit=count)
     except Exception as e:
-        await update.message.reply_text(f"❌ خطأ في جلب الرسائل: {e}")
+        await update.message.reply_text(f"❌ خطأ: {e}")
         return
 
     if media_only or download_mode:
@@ -668,6 +651,226 @@ async def get_cmd(update, context):
         await _send_as_txt_file(update, messages, chat_input, media_only)
     else:
         await _send_as_text(update, messages, chat_input, media_only)
+
+
+# === /sendget helpers ===
+def looks_like_processing(text: str) -> bool:
+    if not text or len(text) > 100:
+        return False
+    tl = text.lower()
+    return any(kw in tl for kw in PROCESSING_KEYWORDS)
+
+
+async def collect_bot_responses(entity, sent_id, timeout=60.0, quiet_period=4.0, progress_callback=None):
+    responses = []
+    start = asyncio.get_event_loop().time()
+    last_received = None
+    last_id = sent_id
+    has_substantive = False
+    last_progress = start
+
+    while True:
+        now = asyncio.get_event_loop().time()
+        elapsed = now - start
+
+        if elapsed > timeout:
+            break
+
+        if has_substantive and last_received and (now - last_received) > quiet_period:
+            break
+
+        if progress_callback and not has_substantive and now - last_progress > 15:
+            try:
+                await progress_callback(elapsed)
+            except Exception:
+                pass
+            last_progress = now
+
+        try:
+            new_msgs = await USER_CLIENT.get_messages(entity, min_id=last_id, limit=10)
+            new_msgs = [m for m in new_msgs if not m.out and m.id > last_id]
+            if new_msgs:
+                new_msgs.sort(key=lambda m: m.id)
+                responses.extend(new_msgs)
+                last_id = new_msgs[-1].id
+                last_received = now
+                for m in new_msgs:
+                    text = m.message or ''
+                    if m.media or (text and not looks_like_processing(text)):
+                        has_substantive = True
+                        break
+        except Exception as e:
+            logger.error(f"Poll error: {e}")
+
+        await asyncio.sleep(0.5)
+
+    if responses and has_substantive:
+        try:
+            ids = [m.id for m in responses]
+            fresh = await USER_CLIENT.get_messages(entity, ids=ids)
+            if fresh:
+                if not isinstance(fresh, list):
+                    fresh = [fresh]
+                fresh = [m for m in fresh if m is not None]
+                fresh.sort(key=lambda m: m.id)
+                if fresh:
+                    responses = fresh
+        except Exception as e:
+            logger.error(f"Refresh error: {e}")
+
+    return responses
+
+
+async def sendget_cmd(update, context):
+    if not await require_auth(update, context):
+        return
+    if not USER_CLIENT or not await USER_CLIENT.is_user_authorized():
+        await update.message.reply_text("❌ الحساب الشخصي غير متصل.")
+        return
+
+    text = update.message.text or ''
+    first_space = text.find(' ')
+    rest = text[first_space + 1:].strip() if first_space != -1 else ''
+
+    if '|' not in rest:
+        await update.message.reply_text(
+            "❌ الصيغة:\n"
+            "/sendget <chat> [timeout=60s] | <message>\n\n"
+            "أمثلة:\n"
+            "/sendget @DeepSeek_bot | ما هو 2+2؟\n"
+            "/sendget @bot timeout=120s | سؤال"
+        )
+        return
+
+    left, message = rest.split('|', 1)
+    message = message.strip()
+    if not message:
+        await update.message.reply_text("❌ الرسالة فارغة.")
+        return
+
+    parts = left.strip().split()
+    if not parts:
+        await update.message.reply_text("❌ يجب تحديد الدردشة/البوت.")
+        return
+
+    chat_input = parts[0]
+    timeout = 60.0
+
+    for p in parts[1:]:
+        if p.lower().startswith('timeout='):
+            try:
+                timeout = parse_duration(p[8:])
+                if timeout < 1 or timeout > 600:
+                    raise ValueError("timeout must be 1-600s")
+            except ValueError as e:
+                await update.message.reply_text(f"❌ timeout غير صحيح: {e}")
+                return
+        else:
+            await update.message.reply_text(f"❌ معامل غير معروف: {p}\nاستخدم timeout=30s.")
+            return
+
+    key = (update.effective_user.id, chat_input)
+    if key in ACTIVE_SENDGETS:
+        await update.message.reply_text("⚠️ لديك عملية جارية مع هذا الهدف.")
+        return
+
+    try:
+        entity = await resolve_chat(chat_input)
+    except Exception as e:
+        await update.message.reply_text(f"❌ تعذّر الوصول إلى '{chat_input}':\n{e}")
+        return
+
+    ACTIVE_SENDGETS.add(key)
+    try:
+        try:
+            sent = await USER_CLIENT.send_message(entity, message)
+        except FloodWaitError as e:
+            await update.message.reply_text(f"⏳ FloodWait: انتظار {e.seconds}ث...")
+            await asyncio.sleep(e.seconds + 1)
+            try:
+                sent = await USER_CLIENT.send_message(entity, message)
+            except Exception as e2:
+                await update.message.reply_text(f"❌ فشل الإرسال: {e2}")
+                return
+        except Exception as e:
+            await update.message.reply_text(f"❌ فشل الإرسال: {e}")
+            return
+
+        progress_msg = await update.message.reply_text(
+            f"📤 أُرسلت الرسالة إلى {chat_input}\n"
+            f"⏳ جاري الانتظار (حد أقصى: {int(timeout)}s)..."
+        )
+
+        async def on_progress(elapsed):
+            try:
+                await progress_msg.edit_text(
+                    f"⏳ ما زال ينتظر... ({int(elapsed)}s / {int(timeout)}s)"
+                )
+            except Exception:
+                pass
+
+        responses = await collect_bot_responses(
+            entity, sent.id, timeout=timeout, quiet_period=4.0,
+            progress_callback=on_progress
+        )
+
+        try:
+            await progress_msg.delete()
+        except Exception:
+            pass
+
+        if not responses:
+            STATS['sendget_fail'] += 1
+            await update.message.reply_text(
+                f"⏱️ انتهى الوقت ({int(timeout)}s) بدون رد من {chat_input}.\n\n"
+                f"أسباب محتملة:\n"
+                f"• البوت بطيء (جرّب: timeout=120s)\n"
+                f"• لم يفهم الرسالة\n"
+                f"• متوقف مؤقتًا"
+            )
+            log_event(f"⏱️ /sendget: no response from {chat_input}")
+            return
+
+        text_responses = [m for m in responses if not m.media and m.message]
+        media_responses = [m for m in responses if m.media]
+
+        await update.message.reply_text(
+            f"📥 استُلم {len(responses)} رد من {chat_input}:"
+        )
+
+        total = len(text_responses)
+        for i, msg in enumerate(text_responses, 1):
+            prefix = f"[{i}/{total}]\n" if total > 1 else ""
+            body = prefix + msg.message
+            try:
+                if len(body) <= 4000:
+                    await update.message.reply_text(body)
+                else:
+                    if prefix:
+                        await update.message.reply_text(prefix.rstrip())
+                    for j in range(0, len(msg.message), 4000):
+                        await update.message.reply_text(msg.message[j:j + 4000])
+            except Exception as e:
+                logger.error(f"Forward text error: {e}")
+                await update.message.reply_text(f"⚠️ فشل توجيه: {e}")
+            await asyncio.sleep(0.2)
+
+        if media_responses:
+            await update.message.reply_text(
+                f"📎 جاري تحميل {len(media_responses)} وسائط..."
+            )
+            for i, msg in enumerate(media_responses, 1):
+                try:
+                    await _download_and_send_one(update, msg, i)
+                except Exception as e:
+                    logger.error(f"Forward media #{i} error: {e}")
+                await asyncio.sleep(0.3)
+
+        STATS['sendget_ok'] += 1
+        log_event(f"✅ /sendget: {len(responses)} responses from {chat_input}")
+
+    finally:
+        ACTIVE_SENDGETS.discard(key)
 
 
 async def tasks_cmd(update, context):
@@ -713,10 +916,11 @@ async def stats_cmd(update, context):
     active = len([t for t in TASKS.values() if t.running])
     await update.message.reply_text(
         f"📊 الإحصائيات:\n\n"
-        f"✅ أُرسل: {STATS['total_sent']}\n"
-        f"❌ فشل: {STATS['total_failed']}\n"
-        f"🟢 مهام نشطة: {active}\n"
-        f"📋 إجمالي المهام في الذاكرة: {len(TASKS)}"
+        f"📤 رسائل مُرسلة: {STATS['total_sent']}\n"
+        f"❌ فشل إرسال: {STATS['total_failed']}\n"
+        f"🔄 /sendget نجح: {STATS['sendget_ok']}\n"
+        f"🔄 /sendget فشل: {STATS['sendget_fail']}\n"
+        f"🟢 مهام نشطة: {active}"
     )
 
 
@@ -805,6 +1009,8 @@ async def main():
     application.add_handler(CommandHandler("status", status_cmd))
     application.add_handler(CommandHandler("whoami", whoami_cmd))
     application.add_handler(CommandHandler("send", send_cmd))
+    application.add_handler(CommandHandler("sendget", sendget_cmd))
+    application.add_handler(CommandHandler("ask", sendget_cmd))
     application.add_handler(CommandHandler("get", get_cmd))
     application.add_handler(CommandHandler("tasks", tasks_cmd))
     application.add_handler(CommandHandler("cancel", cancel_cmd))
