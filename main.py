@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import os
 from datetime import datetime
@@ -244,6 +245,7 @@ async def help_cmd(update, context):
     await update.message.reply_text(
         "📋 الأوامر:\n\n"
         "/send <chat> <schedule> | <message> — إرسال رسالة\n"
+        "/get <chat> [count] [save] [media] — جلب آخر الرسائل\n"
         "/tasks — عرض المهام النشطة\n"
         "/cancel <id|all> — إلغاء مهمة\n"
         "/stats — الإحصائيات\n"
@@ -257,7 +259,12 @@ async def help_cmd(update, context):
         "/send @mychannel once 1h | بعد ساعة\n"
         "/send @mychannel every 2m | كل دقيقتين\n"
         "/send @mychannel every 2m 5 | 5 مرات\n"
-        "/send @mychannel every 0.01s | كل 10ms"
+        "/send @mychannel every 0.01s | كل 10ms\n\n"
+        "📝 أمثلة /get:\n"
+        "/get @group 10 — آخر 10 رسائل\n"
+        "/get @group 20 save — حفظ في ملف .txt\n"
+        "/get @group 10 media — وسائط فقط\n"
+        "/get @group 15 save media — وسائط في ملف"
     )
 
 
@@ -363,6 +370,167 @@ async def send_cmd(update, context):
         f"🎯 إلى: {chat}\n\n"
         f"استخدم /tasks للمتابعة، /cancel {tid} للإلغاء."
     )
+
+
+# === /get: جلب آخر الرسائل ===
+def _get_sender_name(msg) -> str:
+    if msg.sender:
+        return (
+            getattr(msg.sender, 'first_name', None)
+            or getattr(msg.sender, 'title', None)
+            or 'Unknown'
+        )
+    return '?'
+
+
+def _get_message_text(msg) -> str:
+    text = (msg.message or '').strip().replace('\n', ' ')
+    if not text and msg.media:
+        text = f"[وسائط: {type(msg.media).__name__}]"
+    if not text:
+        text = "[رسالة فارغة]"
+    return text
+
+
+async def get_cmd(update, context):
+    if not await require_auth(update, context):
+        return
+    if not USER_CLIENT or not await USER_CLIENT.is_user_authorized():
+        await update.message.reply_text("❌ الحساب الشخصي غير متصل.")
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "❌ الصيغة:\n"
+            "/get <chat> [count] [save] [media]\n\n"
+            "أمثلة:\n"
+            "/get @group 10\n"
+            "/get @group 10 save\n"
+            "/get @group 10 media\n"
+            "/get @group 20 save media"
+        )
+        return
+
+    args = list(context.args)
+    save_mode = False
+    media_only = False
+
+    if 'save' in args:
+        save_mode = True
+        args.remove('save')
+    if 'media' in args:
+        media_only = True
+        args.remove('media')
+
+    if not args:
+        await update.message.reply_text("❌ يجب تحديد المحادثة.")
+        return
+
+    chat_input = args[0]
+    count = 10
+
+    if len(args) >= 2:
+        try:
+            count = int(args[1])
+            if count < 1 or count > 100:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ العدد يجب أن يكون رقمًا بين 1 و 100.")
+            return
+
+    try:
+        entity = await resolve_chat(chat_input)
+    except Exception as e:
+        await update.message.reply_text(f"❌ تعذّر الوصول إلى '{chat_input}':\n{e}")
+        return
+
+    try:
+        messages = await USER_CLIENT.get_messages(entity, limit=count)
+    except Exception as e:
+        await update.message.reply_text(f"❌ خطأ في جلب الرسائل: {e}")
+        return
+
+    if media_only:
+        messages = [m for m in messages if m.media]
+        if not messages:
+            await update.message.reply_text("📭 لا توجد رسائل وسائط في هذه الدفعة.")
+            return
+
+    if not messages:
+        await update.message.reply_text("📭 لا توجد رسائل في هذه المحادثة.")
+        return
+
+    # عكس الترتيب ليصبح زمنيًا (الأقدم أولاً)
+    messages = list(reversed(messages))
+
+    # === وضع الحفظ في ملف ===
+    if save_mode:
+        lines = [f"# آخر {len(messages)} رسالة من {chat_input}"]
+        if media_only:
+            lines.append("# وسائط فقط")
+        lines.append(f"# التاريخ: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append("")
+
+        for i, msg in enumerate(messages, 1):
+            sender = _get_sender_name(msg)
+            text = _get_message_text(msg)
+            date_str = msg.date.strftime('%Y-%m-%d %H:%M:%S') if msg.date else '?'
+            lines.append(f"[{i}] {date_str}")
+            lines.append(f"    من: {sender}")
+            lines.append(f"    {text}")
+            lines.append("")
+
+        content = "\n".join(lines).encode('utf-8')
+        bio = io.BytesIO(content)
+        safe_name = chat_input.replace('/', '_').replace('@', '').replace(':', '_')
+        bio.name = f"messages_{safe_name}_{len(messages)}.txt"
+
+        caption = f"📄 آخر {len(messages)} رسالة من {chat_input}"
+        if media_only:
+            caption += " (وسائط فقط)"
+
+        await update.message.reply_document(document=bio, caption=caption)
+        log_event(f"📄 /get save: {len(messages)} messages from {chat_input}")
+        return
+
+    # === الوضع النصي ===
+    MAX_LEN = 4000
+    header = f"📬 آخر {len(messages)} رسالة من {chat_input}"
+    if media_only:
+        header += " (وسائط فقط)"
+    header += ":"
+
+    def build_lines(per_msg_limit: int):
+        lines = [header, ""]
+        for i, msg in enumerate(messages, 1):
+            sender = _get_sender_name(msg)
+            text = _get_message_text(msg)
+            if len(text) > per_msg_limit:
+                text = text[:per_msg_limit] + '…'
+            lines.append(f"{i}. {sender}: {text}")
+        return lines
+
+    # تقليص تدريجي حتى تناسب رسالة واحدة
+    for limit in (500, 300, 200, 150, 100, 60, 40, 20):
+        result = "\n".join(build_lines(limit))
+        if len(result) <= MAX_LEN:
+            await update.message.reply_text(result)
+            return
+
+    # حتى بعد أقصى تقليص لم تناسب — إرسال على أجزاء
+    await update.message.reply_text("⚠️ عدد كبير جدًا، سيتم الإرسال على أجزاء.")
+
+    lines = build_lines(40)
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > MAX_LEN:
+            if chunk:
+                await update.message.reply_text(chunk)
+            chunk = line
+        else:
+            chunk = (chunk + "\n" + line) if chunk else line
+    if chunk:
+        await update.message.reply_text(chunk)
 
 
 async def tasks_cmd(update, context):
@@ -500,6 +668,7 @@ async def main():
     application.add_handler(CommandHandler("status", status_cmd))
     application.add_handler(CommandHandler("whoami", whoami_cmd))
     application.add_handler(CommandHandler("send", send_cmd))
+    application.add_handler(CommandHandler("get", get_cmd))
     application.add_handler(CommandHandler("tasks", tasks_cmd))
     application.add_handler(CommandHandler("cancel", cancel_cmd))
     application.add_handler(CommandHandler("stats", stats_cmd))
