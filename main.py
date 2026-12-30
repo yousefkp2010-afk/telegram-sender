@@ -19,6 +19,14 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
 
+from video_gen import (
+    generate_full_video,
+    init_video_support,
+    AVAILABLE_VOICES,
+    DEFAULT_VOICE_KEY,
+    GEMINI_API_KEY,
+)
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -45,9 +53,9 @@ STATS = {
     'total_sent': 0, 'total_failed': 0,
     'sendget_ok': 0, 'sendget_fail': 0,
     'superask_ok': 0, 'superask_fail': 0,
+    'video_ok': 0, 'video_fail': 0,
 }
 
-# === آخر /superask (للوصول الكامل عبر /superask_full) ===
 LAST_SUPERASK: dict | None = None
 
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -288,13 +296,14 @@ async def help_cmd(update, context):
         "/sendget <chat> [timeout=60s] | <message> — إرسال وانتظار الرد\n"
         "/superask @b1 & @b2 then @merger : <msg> — دمج آراء عدة بوتات\n"
         "/superask_full — عرض آخر /superask بالتفصيل الكامل\n"
+        "/animatedvideo [voice=x] <desc> | <narration> — فيديو بصورة+صوت+كابشنز\n"
         "/ask — اسم بديل لـ /sendget\n"
         "/get <chat> [count] [save] [media] [download] — جلب الرسائل\n"
         "/tasks / /cancel / /stats / /log / /status / /whoami / /logout / /help\n\n"
-        "📝 أمثلة /superask:\n"
-        "/superask @bot1 & @bot2 then @bot3 : سؤال معقد\n"
-        "/superask @DeepSeek_bot & @ChatGPT_bot then @Gemini_bot : ما هو 2+2؟\n\n"
-        "⚠️ /superask: نص فقط (مصدر 150s، دمج 240s)"
+        "📝 مثال /animatedvideo:\n"
+        "/animatedvideo غروب الشمس | الشمس تغيب بهدوء على البحر\n"
+        "/animatedvideo voice=hamed قطة بيضاء | القطة تلعب في الحديقة\n\n"
+        "🎤 الأصوات: salma (افتراضي), hamed, zariyah, amany"
     )
 
 
@@ -397,7 +406,6 @@ async def send_cmd(update, context):
     )
 
 
-# === /get helpers ===
 def _get_sender_name(msg) -> str:
     if msg.sender:
         return (
@@ -675,7 +683,6 @@ async def get_cmd(update, context):
         await _send_as_text(update, messages, chat_input, media_only)
 
 
-# === /sendget ===
 def looks_like_processing(text: str) -> bool:
     if not text:
         return False
@@ -992,11 +999,7 @@ async def sendget_cmd(update, context):
         ACTIVE_SENDGETS.discard(key)
 
 
-# === /superask ===
 def build_merger_prompt(original_message: str, source_responses: list[tuple[str, str]]) -> str:
-    """
-    برومبت صارم: احتفظ بكل شيء، لا تُضف كثيرًا.
-    """
     header = (
         "لدي سؤال وآراء من عدة نماذج ذكاء اصطناعي.\n"
         "مهمتك: دمج هذه الآراء في جواب واحد نهائي عالي الجودة.\n\n"
@@ -1061,9 +1064,7 @@ async def superask_cmd(update, context):
     else:
         await update.message.reply_text(
             "❌ الصيغة:\n"
-            "/superask @bot1 & @bot2 then @merger : <message>\n\n"
-            "مثال:\n"
-            "/superask @DeepSeek_bot & @ChatGPT_bot then @Gemini_bot : ما هو 2+2؟"
+            "/superask @bot1 & @bot2 then @merger : <message>"
         )
         return
 
@@ -1075,8 +1076,7 @@ async def superask_cmd(update, context):
     left = left.strip()
     if ' then ' not in left.lower():
         await update.message.reply_text(
-            "❌ يجب استخدام ' then ' لفصل المصادر عن بوت الدمج.\n"
-            "مثال: @bot1 & @bot2 then @merger"
+            "❌ يجب استخدام ' then ' لفصل المصادر عن بوت الدمج."
         )
         return
 
@@ -1109,7 +1109,6 @@ async def superask_cmd(update, context):
     ACTIVE_SENDGETS.add(key)
     start_time = time.time()
     try:
-        # Resolve bots
         source_entities = []
         for bot in source_bots:
             try:
@@ -1132,7 +1131,6 @@ async def superask_cmd(update, context):
             f"⏳ جاري الإرسال..."
         )
 
-        # Ask all sources in parallel with live status
         completed_bots = []
         all_bot_names = [b for b, _ in source_entities]
 
@@ -1202,7 +1200,6 @@ async def superask_cmd(update, context):
             log_event(f"❌ /superask: only {len(responses_for_merge)} responses")
             return
 
-        # Build prompt and send to merger
         merger_prompt = build_merger_prompt(message, responses_for_merge)
 
         try:
@@ -1244,12 +1241,10 @@ async def superask_cmd(update, context):
         final_answer = "\n".join(merger_texts)
         elapsed = time.time() - start_time
 
-        # Detect over-addition
         total_source_chars = sum(len(r) for _, r in responses_for_merge)
         merger_chars = len(final_answer)
         over_added = merger_chars > total_source_chars * 1.1
 
-        # Save for /superask_full
         LAST_SUPERASK = {
             'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'question': message,
@@ -1265,7 +1260,6 @@ async def superask_cmd(update, context):
         except Exception:
             pass
 
-        # Summary
         await update.message.reply_text(
             f"✅ اكتمل /superask في {elapsed:.1f}ث\n"
             f"📥 استُلمت {len(responses_for_merge)} إجابة\n"
@@ -1284,7 +1278,6 @@ async def superask_cmd(update, context):
                 f"⚠️ مصادر فشلت: {', '.join([b for b, _ in per_bot_failed])}"
             )
 
-        # Source previews with char counts
         for bot_name, resp in responses_for_merge:
             if len(resp) > PREVIEW_LEN:
                 preview = resp[:PREVIEW_LEN] + (
@@ -1300,7 +1293,6 @@ async def superask_cmd(update, context):
                 pass
             await asyncio.sleep(0.3)
 
-        # Final answer
         await update.message.reply_text("🎯 الإجابة النهائية:")
         if len(final_answer) <= 4000:
             await update.message.reply_text(final_answer)
@@ -1320,7 +1312,6 @@ async def superask_cmd(update, context):
 
 
 async def superask_full_cmd(update, context):
-    """عرض آخر /superask بالتفصيل الكامل."""
     if not await require_auth(update, context):
         return
 
@@ -1344,11 +1335,9 @@ async def superask_full_cmd(update, context):
 
     await update.message.reply_text(header)
 
-    # Question
     q = data['question']
     await update.message.reply_text(f"❓ السؤال:\n{q}")
 
-    # Sources - full text
     for bot_name, resp in data['sources']:
         await update.message.reply_text(
             f"━━━ 💬 {bot_name} ({len(resp)} حرف) ━━━"
@@ -1361,7 +1350,6 @@ async def superask_full_cmd(update, context):
                 await asyncio.sleep(0.3)
         await asyncio.sleep(0.3)
 
-    # Final
     final = data['final']
     await update.message.reply_text(
         f"━━━ 🎯 الإجابة النهائية ({len(final)} حرف) ━━━"
@@ -1372,6 +1360,130 @@ async def superask_full_cmd(update, context):
         for i in range(0, len(final), 4000):
             await update.message.reply_text(final[i:i + 4000])
             await asyncio.sleep(0.3)
+
+
+async def animatedvideo_cmd(update, context):
+    if not await require_auth(update, context):
+        return
+
+    text = update.message.text or ''
+    first_space = text.find(' ')
+    rest = text[first_space + 1:].strip() if first_space != -1 else ''
+
+    if not rest:
+        await update.message.reply_text(
+            "🎬 الصيغة:\n"
+            "/animatedvideo [voice=اسم] <وصف الصورة> | <النص>\n\n"
+            "أمثلة:\n"
+            "/animatedvideo غروب الشمس | الشمس تغيب بهدوء على البحر\n"
+            "/animatedvideo voice=hamed قطة بيضاء | القطة تلعب في الحديقة\n\n"
+            "الأصوات المتاحة:\n"
+            "• salma (افتراضي) — مصرية، أنثى\n"
+            "• hamed — سعودي، ذكر\n"
+            "• zariyah — سعودية، أنثى\n"
+            "• amany — سورية، أنثى"
+        )
+        return
+
+    voice_key = DEFAULT_VOICE_KEY
+    if rest.lower().startswith('voice='):
+        end = rest.find(' ')
+        if end != -1:
+            vname = rest[6:end].strip().lower()
+            rest = rest[end + 1:].strip()
+            if vname in AVAILABLE_VOICES:
+                voice_key = vname
+            else:
+                await update.message.reply_text(
+                    f"⚠️ صوت غير معروف: {vname}\n"
+                    f"المتاح: {', '.join(AVAILABLE_VOICES.keys())}"
+                )
+                return
+        else:
+            await update.message.reply_text("❌ صيغة voice= غير صحيحة.")
+            return
+
+    voice = AVAILABLE_VOICES[voice_key]
+
+    if '|' in rest:
+        image_desc, narration = rest.split('|', 1)
+        image_desc = image_desc.strip()
+        narration = narration.strip()
+    else:
+        image_desc = rest.strip()
+        narration = rest.strip()
+
+    if not image_desc or not narration:
+        await update.message.reply_text("❌ يجب إدخال الوصف والنص.")
+        return
+
+    if len(narration) > 500:
+        await update.message.reply_text(
+            f"⚠️ النص طويل ({len(narration)} حرف). الحد الأقصى 500."
+        )
+        return
+
+    if not GEMINI_API_KEY:
+        await update.message.reply_text(
+            "⚠️ GEMINI_API_KEY غير مضبوط.\n"
+            "سيُستخدم الوصف والنص كما هما (بدون تحسين)."
+        )
+
+    status_msg = await update.message.reply_text("🎬 بدء الإنتاج...")
+
+    async def progress_update(msg):
+        try:
+            await status_msg.edit_text(msg)
+        except Exception:
+            pass
+
+    try:
+        start = time.time()
+        result = await generate_full_video(
+            image_desc, narration, voice, progress_update
+        )
+        elapsed = time.time() - start
+
+        await progress_update("📤 جاري الإرسال...")
+
+        video_bio = io.BytesIO(result["video"])
+        video_bio.name = "video.mp4"
+
+        caption_lines = [
+            f"🎬 فيديو جاهز ({result['duration']:.1f}s)",
+            f"🎤 الصوت: {voice_key}",
+            f"⏱️ الإنتاج: {elapsed:.1f}ث",
+            f"📊 الحجم: {len(result['video']) / 1024:.0f} KB",
+        ]
+        if not result["has_captions"]:
+            caption_lines.append("⚠️ الكابشنز غير متاحة (libass/font)")
+        caption = "\n".join(caption_lines)
+
+        await update.message.reply_video(
+            video=video_bio,
+            caption=caption,
+            supports_streaming=True,
+        )
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+        STATS['video_ok'] += 1
+        log_event(
+            f"✅ /animatedvideo: {elapsed:.1f}s, "
+            f"{len(result['video']) // 1024}KB, captions={result['has_captions']}"
+        )
+
+    except Exception as e:
+        logger.error(f"Animated video error: {e}", exc_info=True)
+        STATS['video_fail'] += 1
+        try:
+            await status_msg.edit_text(f"❌ فشل الإنتاج:\n{str(e)[:500]}")
+        except Exception:
+            pass
+        log_event(f"❌ /animatedvideo: {str(e)[:200]}")
 
 
 async def tasks_cmd(update, context):
@@ -1423,6 +1535,8 @@ async def stats_cmd(update, context):
         f"🔄 /sendget فشل: {STATS['sendget_fail']}\n"
         f"🧠 /superask نجح: {STATS['superask_ok']}\n"
         f"🧠 /superask فشل: {STATS['superask_fail']}\n"
+        f"🎬 /animatedvideo نجح: {STATS['video_ok']}\n"
+        f"🎬 /animatedvideo فشل: {STATS['video_fail']}\n"
         f"🟢 مهام نشطة: {active}"
     )
 
@@ -1501,6 +1615,7 @@ async def main():
     global BOT_APP
     await run_web_server()
     asyncio.create_task(init_user_client())
+    asyncio.create_task(init_video_support())
 
     application = Application.builder().token(BOT_TOKEN).build()
     BOT_APP = application
@@ -1515,6 +1630,7 @@ async def main():
     application.add_handler(CommandHandler("sendget", sendget_cmd))
     application.add_handler(CommandHandler("superask", superask_cmd))
     application.add_handler(CommandHandler("superask_full", superask_full_cmd))
+    application.add_handler(CommandHandler("animatedvideo", animatedvideo_cmd))
     application.add_handler(CommandHandler("ask", sendget_cmd))
     application.add_handler(CommandHandler("get", get_cmd))
     application.add_handler(CommandHandler("tasks", tasks_cmd))
