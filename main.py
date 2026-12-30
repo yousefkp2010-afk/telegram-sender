@@ -296,14 +296,15 @@ async def help_cmd(update, context):
         "/sendget <chat> [timeout=60s] | <message> — إرسال وانتظار الرد\n"
         "/superask @b1 & @b2 then @merger : <msg> — دمج آراء عدة بوتات\n"
         "/superask_full — عرض آخر /superask بالتفصيل الكامل\n"
-        "/animatedvideo [voice=x] <desc> | <narration> — فيديو بصورة+صوت+كابشنز\n"
+        "/animatedvideo [voice=x] <desc> | <narration> — فيديو بصورة+صوت+كابشنز (إنجليزي)\n"
         "/ask — اسم بديل لـ /sendget\n"
         "/get <chat> [count] [save] [media] [download] — جلب الرسائل\n"
         "/tasks / /cancel / /stats / /log / /status / /whoami / /logout / /help\n\n"
         "📝 مثال /animatedvideo:\n"
-        "/animatedvideo غروب الشمس | الشمس تغيب بهدوء على البحر\n"
-        "/animatedvideo voice=hamed قطة بيضاء | القطة تلعب في الحديقة\n\n"
-        "🎤 الأصوات: salma (افتراضي), hamed, zariyah, amany"
+        "/animatedvideo sunset over sea | The sun sets quietly on the ocean\n"
+        "/animatedvideo voice=guy white cat | A white cat plays in the garden\n\n"
+        "🎤 الأصوات: aria (افتراضي), guy, jenny, ryan, sonia\n"
+        "🌍 الصوت والكابشنز بالإنجليزية (Gemini يترجم النص تلقائيًا)"
     )
 
 
@@ -1371,17 +1372,16 @@ async def animatedvideo_cmd(update, context):
     rest = text[first_space + 1:].strip() if first_space != -1 else ''
 
     if not rest:
+        voices_list = ", ".join(AVAILABLE_VOICES.keys())
         await update.message.reply_text(
             "🎬 الصيغة:\n"
             "/animatedvideo [voice=اسم] <وصف الصورة> | <النص>\n\n"
             "أمثلة:\n"
-            "/animatedvideo غروب الشمس | الشمس تغيب بهدوء على البحر\n"
-            "/animatedvideo voice=hamed قطة بيضاء | القطة تلعب في الحديقة\n\n"
-            "الأصوات المتاحة:\n"
-            "• salma (افتراضي) — مصرية، أنثى\n"
-            "• hamed — سعودي، ذكر\n"
-            "• zariyah — سعودية، أنثى\n"
-            "• amany — سورية، أنثى"
+            "/animatedvideo sunset over sea | The sun sets quietly on the ocean\n"
+            "/animatedvideo voice=guy white cat | A white cat plays in the garden\n\n"
+            f"الأصوات المتاحة (إنجليزية): {voices_list}\n"
+            f"الافتراضي: {DEFAULT_VOICE_KEY}\n\n"
+            "💡 يمكنك كتابة الوصف والنص بالعربية — Gemini سيترجمها للإنجليزية تلقائيًا"
         )
         return
 
@@ -1417,9 +1417,9 @@ async def animatedvideo_cmd(update, context):
         await update.message.reply_text("❌ يجب إدخال الوصف والنص.")
         return
 
-    if len(narration) > 500:
+    if len(narration) > 800:
         await update.message.reply_text(
-            f"⚠️ النص طويل ({len(narration)} حرف). الحد الأقصى 500."
+            f"⚠️ النص طويل ({len(narration)} حرف). الحد الأقصى 800."
         )
         return
 
@@ -1454,9 +1454,10 @@ async def animatedvideo_cmd(update, context):
             f"🎤 الصوت: {voice_key}",
             f"⏱️ الإنتاج: {elapsed:.1f}ث",
             f"📊 الحجم: {len(result['video']) / 1024:.0f} KB",
+            f"📝 الكابشنز: {result['caption_method']}",
         ]
         if not result["has_captions"]:
-            caption_lines.append("⚠️ الكابشنز غير متاحة (libass/font)")
+            caption_lines.append("⚠️ لا توجد كابشنز (فلاتر غير متاحة)")
         caption = "\n".join(caption_lines)
 
         await update.message.reply_video(
@@ -1473,7 +1474,7 @@ async def animatedvideo_cmd(update, context):
         STATS['video_ok'] += 1
         log_event(
             f"✅ /animatedvideo: {elapsed:.1f}s, "
-            f"{len(result['video']) // 1024}KB, captions={result['has_captions']}"
+            f"{len(result['video']) // 1024}KB, captions={result['caption_method']}"
         )
 
     except Exception as e:
