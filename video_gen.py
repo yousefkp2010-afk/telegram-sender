@@ -26,68 +26,72 @@ SCALE_UP_WIDTH = 1280
 SCALE_UP_HEIGHT = 960
 ZOOM_INCREMENT = 0.0015
 ZOOM_MAX = 1.3
-MAX_DURATION_S = 20.0
-MAX_NARRATION_CHARS = 500
+MAX_DURATION_S = 25.0
+MAX_NARRATION_CHARS = 800
 FFMPEG_TIMEOUT_S = 180
 IMAGE_TIMEOUT_S = 90
 
 AVAILABLE_VOICES = {
-    "salma": "ar-EG-SalmaNeural",
-    "hamed": "ar-SA-HamedNeural",
-    "zariyah": "ar-SA-ZariyahNeural",
-    "amany": "ar-SY-AmanyNeural",
+    "aria": "en-US-AriaNeural",      # female, US
+    "guy": "en-US-GuyNeural",        # male, US
+    "jenny": "en-US-JennyNeural",    # female, US, conversational
+    "ryan": "en-GB-RyanNeural",      # male, UK
+    "sonia": "en-GB-SoniaNeural",    # female, UK
 }
-DEFAULT_VOICE_KEY = "salma"
+DEFAULT_VOICE_KEY = "aria"
 
-ARABIC_FONT_URL = (
-    "https://github.com/notofonts/notofonts.github.io/raw/main/"
-    "fonts/NotoSansArabic/hinted/ttf/NotoSansArabic-Regular.ttf"
-)
-ARABIC_FONT_PATH = "/tmp/NotoSansArabic-Regular.ttf"
-ARABIC_FONT_FAMILY = "Noto Sans Arabic"
+FONT_URLS = [
+    "https://github.com/dejavu-fonts/dejavu-fonts/raw/v2.37/ttf/DejaVuSans-Bold.ttf",
+    "https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSans/hinted/ttf/NotoSans-Bold.ttf",
+    "https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSansArabic/hinted/ttf/NotoSansArabic-Bold.ttf",
+]
+FONT_PATH = "/tmp/caption_font.ttf"
 
-_ASS_AVAILABLE = None
+_FILTER_CACHE = {}
 
 
-async def ensure_arabic_font():
-    if os.path.exists(ARABIC_FONT_PATH):
-        return ARABIC_FONT_PATH
+async def check_filter_available(filter_name: str) -> bool:
+    if filter_name in _FILTER_CACHE:
+        return _FILTER_CACHE[filter_name]
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                ARABIC_FONT_URL,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as resp:
-                if resp.status == 200:
-                    content = await resp.read()
-                    with open(ARABIC_FONT_PATH, "wb") as f:
-                        f.write(content)
-                    logger.info(f"✅ Arabic font downloaded ({len(content)} bytes)")
-                    return ARABIC_FONT_PATH
-                logger.warning(f"Font download status {resp.status}")
-    except Exception as e:
-        logger.warning(f"Font download failed: {e}")
-    return None
-
-
-async def check_ass_available():
-    global _ASS_AVAILABLE
-    if _ASS_AVAILABLE is not None:
-        return _ASS_AVAILABLE
-    try:
-        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         proc = await asyncio.create_subprocess_exec(
             ffmpeg, "-filters",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, _ = await proc.communicate()
-        _ASS_AVAILABLE = b" ass " in stdout or b" ass " in stdout.lower()
-        logger.info(f"ASS filter available: {_ASS_AVAILABLE}")
+        text = stdout.decode("utf-8", errors="replace")
+        found = re.search(rf'\b{re.escape(filter_name)}\b', text) is not None
+        _FILTER_CACHE[filter_name] = found
+        logger.info(f"Filter '{filter_name}': {'✅ available' if found else '❌ NOT available'}")
+        return found
     except Exception as e:
-        logger.warning(f"check_ass_available failed: {e}")
-        _ASS_AVAILABLE = False
-    return _ASS_AVAILABLE
+        logger.warning(f"Filter check {filter_name} failed: {e}")
+        _FILTER_CACHE[filter_name] = False
+        return False
+
+
+async def ensure_font() -> str | None:
+    if os.path.exists(FONT_PATH) and os.path.getsize(FONT_PATH) > 1000:
+        return FONT_PATH
+    for url in FONT_URLS:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=30)
+                ) as resp:
+                    if resp.status == 200:
+                        content = await resp.read()
+                        if len(content) > 1000:
+                            with open(FONT_PATH, "wb") as f:
+                                f.write(content)
+                            logger.info(f"✅ Font downloaded: {url} ({len(content)} bytes)")
+                            return FONT_PATH
+        except Exception as e:
+            logger.warning(f"Font fetch {url} failed: {e}")
+    logger.error("❌ All font URLs failed")
+    return None
 
 
 async def init_video_support():
@@ -96,13 +100,25 @@ async def init_video_support():
         logger.info(f"✅ FFmpeg ready: {ffmpeg_path}")
     except Exception as e:
         logger.error(f"❌ FFmpeg init failed: {e}")
-    font = await ensure_arabic_font()
+        return
+
+    font = await ensure_font()
     if font:
-        logger.info(f"✅ Arabic font ready: {font}")
-    await check_ass_available()
+        logger.info(f"✅ Font ready: {font}")
+    else:
+        logger.warning("⚠️ No font available — captions may fail")
+
+    has_ass = await check_filter_available("ass")
+    has_subtitles = await check_filter_available("subtitles")
+    has_drawtext = await check_filter_available("drawtext")
+
+    logger.info(
+        f"📋 Caption filters: ass={has_ass}, "
+        f"subtitles={has_subtitles}, drawtext={has_drawtext}"
+    )
 
 
-async def enhance_with_gemini(image_desc: str, narration: str):
+async def enhance_with_gemini(image_desc: str, narration: str) -> dict:
     if not GEMINI_API_KEY:
         return {"image_prompt": image_desc, "narration": narration}
 
@@ -112,23 +128,26 @@ async def enhance_with_gemini(image_desc: str, narration: str):
         logger.warning(f"Gemini config failed: {e}")
         return {"image_prompt": image_desc, "narration": narration}
 
-    prompt = f"""أنت مساعد لإنتاج فيديوهات قصيرة سينمائية.
-سأعطيك وصفًا للصورة ونصًا للتعليق الصوتي بالعربية.
+    prompt = f"""You are a creative assistant producing short cinematic videos (5-15 seconds).
 
-أعطني JSON فقط (بدون أي نص إضافي) بهذا الشكل:
+I'll give you an image description and a narration text (in any language).
+
+Return ONLY valid JSON (no markdown, no code fences, no extra text) with this structure:
 {{
-  "image_prompt": "وصف الصورة بالإنجليزية - مفصل، سينمائي، يشمل الإضاءة والمزاج والأسلوب (15-25 كلمة)",
-  "narration": "النص الصوتي بعد تحسينه للتلاوة (علامات ترقيم طبيعية، إملاء صحيح)"
+  "image_prompt": "detailed English description — cinematic style, lighting, mood, atmosphere (15-25 words)",
+  "narration": "English narration for TTS — natural, conversational, engaging (20-45 words, 8-15 seconds spoken)"
 }}
 
-قواعد:
-- image_prompt بالإنجليزية
-- narration بالعربية الفصحى المبسطة
-- لا تضف أي شرح أو نص خارج JSON
+Rules:
+- image_prompt MUST be in English
+- narration MUST be in English (translate from input if needed, preserve meaning)
+- NO emojis, NO special characters, NO abbreviations
+- Use natural punctuation (periods, commas, question marks)
+- Keep it simple and clear for text-to-speech
 
-المدخل:
-وصف الصورة: {image_desc}
-النص الصوتي: {narration}"""
+Input:
+Image description: {image_desc}
+Narration: {narration}"""
 
     models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
 
@@ -139,7 +158,7 @@ async def enhance_with_gemini(image_desc: str, narration: str):
                 generation_config={
                     "response_mime_type": "application/json",
                     "temperature": 0.6,
-                    "max_output_tokens": 500,
+                    "max_output_tokens": 600,
                 },
             )
             response = await model.generate_content_async(prompt)
@@ -209,18 +228,7 @@ def get_audio_duration(audio_bytes: bytes) -> float:
     return audio_file.info.length
 
 
-def format_ass_time(ms: float) -> str:
-    cs = int(ms // 10)
-    seconds = cs // 100
-    centiseconds = cs % 100
-    minutes = seconds // 60
-    hours = minutes // 60
-    seconds = seconds % 60
-    minutes = minutes % 60
-    return f"{hours}:{minutes:02d}:{seconds:02d}.{centiseconds:02d}"
-
-
-def group_words_into_lines(word_boundaries, max_chars=35, max_duration_ms=2500):
+def group_words_into_lines(word_boundaries, max_chars=42, max_duration_ms=3000):
     if not word_boundaries:
         return []
     lines = []
@@ -265,51 +273,124 @@ def group_words_into_lines(word_boundaries, max_chars=35, max_duration_ms=2500):
     return lines
 
 
-def build_ass(word_boundaries, duration_s: float) -> str:
+def _escape_drawtext(text: str) -> str:
+    return (
+        text
+        .replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace(":", "\\:")
+        .replace("%", "\\%")
+    )
+
+
+def build_drawtext_filter(word_boundaries, duration_s: float, font_path: str) -> str:
     lines = group_words_into_lines(word_boundaries)
     if not lines:
         return ""
-
     total_ms = duration_s * 1000
+    parts = []
     for line in lines:
-        if line["end_ms"] > total_ms:
-            line["end_ms"] = total_ms
-        if line["start_ms"] >= total_ms:
-            line["start_ms"] = max(0, total_ms - 100)
+        start_s = max(0, line["start_ms"]) / 1000.0
+        end_s = min(total_ms, line["end_ms"]) / 1000.0
+        if end_s <= start_s:
+            continue
+        text = _escape_drawtext(line["text"])
+        parts.append(
+            f"drawtext=fontfile='{font_path}'"
+            f":text='{text}'"
+            f":enable='between(t,{start_s:.2f},{end_s:.2f})'"
+            f":x=(w-text_w)/2:y=h-90"
+            f":fontsize=26:fontcolor=white"
+            f":borderw=2:bordercolor=black"
+            f":box=1:boxcolor=black@0.6:boxborderw=6"
+        )
+    return ",".join(parts)
 
-    header = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {VIDEO_WIDTH}
-PlayResY: {VIDEO_HEIGHT}
-WrapStyle: 0
-ScaledBorderAndShadow: yes
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{ARABIC_FONT_FAMILY},22,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,20,20,30,1
+def format_srt_time(ms: float) -> str:
+    h = int(ms // 3600000)
+    m = int((ms % 3600000) // 60000)
+    s = int((ms % 60000) // 1000)
+    ms_rem = int(ms % 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms_rem:03d}"
 
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    events = []
-    for line in lines:
-        start = format_ass_time(line["start_ms"])
-        end = format_ass_time(line["end_ms"])
-        text = line["text"].replace("\n", "\\N")
-        events.append(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{text}")
 
-    return header + "\n".join(events) + "\n"
+def build_srt(word_boundaries, duration_s: float) -> str:
+    lines = group_words_into_lines(word_boundaries)
+    if not lines:
+        return ""
+    total_ms = duration_s * 1000
+    entries = []
+    for i, line in enumerate(lines, 1):
+        start_ms = max(0, line["start_ms"])
+        end_ms = min(total_ms, line["end_ms"])
+        if end_ms <= start_ms:
+            continue
+        entries.append(
+            f"{i}\n"
+            f"{format_srt_time(start_ms)} --> {format_srt_time(end_ms)}\n"
+            f"{line['text']}\n"
+        )
+    return "\n".join(entries)
+
+
+def _make_ffmpeg_cmd(
+    ffmpeg_bin, image_path, audio_path, output_path, duration_s,
+    zoompan_vf, extra_vf
+):
+    vf = zoompan_vf
+    if extra_vf:
+        vf = f"{vf},{extra_vf}"
+
+    return [
+        ffmpeg_bin,
+        "-i", image_path,
+        "-i", audio_path,
+        "-filter_complex", f"[0:v]{vf}[v]",
+        "-map", "[v]",
+        "-map", "1:a",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "23",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-t", f"{duration_s:.2f}",
+        "-shortest",
+        "-pix_fmt", "yuv420p",
+        output_path,
+    ]
+
+
+async def _run_ffmpeg(cmd, tmpdir):
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=tmpdir,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=FFMPEG_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise Exception(f"FFmpeg timeout ({FFMPEG_TIMEOUT_S}s)")
+
+    if proc.returncode != 0:
+        err_tail = stderr.decode("utf-8", errors="replace")[-500:]
+        raise Exception(f"FFmpeg failed (code {proc.returncode}): {err_tail}")
 
 
 async def render_video(
     image_bytes: bytes,
     audio_bytes: bytes,
-    ass_content: str,
+    word_boundaries: list,
     duration_s: float,
     font_path: str = None,
-    with_captions: bool = True,
-) -> bytes:
+) -> tuple:
+    """Returns (video_bytes, caption_method_used)."""
     ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+    total_frames = max(1, int(duration_s * VIDEO_FPS))
 
     with tempfile.TemporaryDirectory() as tmpdir:
         image_path = os.path.join(tmpdir, "image.jpg")
@@ -321,73 +402,57 @@ async def render_video(
         with open(audio_path, "wb") as f:
             f.write(audio_bytes)
 
-        has_captions = (
-            with_captions
-            and bool(ass_content)
-            and font_path
-            and os.path.exists(font_path)
-        )
-        if has_captions:
-            with open(os.path.join(tmpdir, "captions.ass"), "w", encoding="utf-8") as f:
-                f.write(ass_content)
-            shutil.copy(
-                font_path,
-                os.path.join(tmpdir, os.path.basename(font_path)),
-            )
-
-        vf_parts = [
-            f"scale={SCALE_UP_WIDTH}:{SCALE_UP_HEIGHT}",
-            (
-                f"zoompan=z='min(zoom+{ZOOM_INCREMENT},{ZOOM_MAX})':"
-                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                f"d=1:s={VIDEO_WIDTH}x{VIDEO_HEIGHT}:fps={VIDEO_FPS}"
-            ),
-        ]
-        if has_captions:
-            vf_parts.append("ass=captions.ass:fontsdir=.")
-
-        filter_complex = f"[0:v]{','.join(vf_parts)}[v]"
-
-        cmd = [
-            ffmpeg_bin,
-            "-loop", "1",
-            "-t", f"{duration_s:.2f}",
-            "-i", image_path,
-            "-i", audio_path,
-            "-filter_complex", filter_complex,
-            "-map", "[v]",
-            "-map", "1:a",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-shortest",
-            "-pix_fmt", "yuv420p",
-            output_path,
-        ]
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=tmpdir,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        zoompan_vf = (
+            f"scale={SCALE_UP_WIDTH}:{SCALE_UP_HEIGHT},"
+            f"zoompan=z='min(zoom+{ZOOM_INCREMENT},{ZOOM_MAX})':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={total_frames}:s={VIDEO_WIDTH}x{VIDEO_HEIGHT}:fps={VIDEO_FPS}"
         )
 
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=FFMPEG_TIMEOUT_S
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise Exception(f"FFmpeg timeout ({FFMPEG_TIMEOUT_S}s)")
+        methods = []
+        has_words = bool(word_boundaries)
 
-        if proc.returncode != 0:
-            err_tail = stderr.decode("utf-8", errors="replace")[-500:]
-            raise Exception(f"FFmpeg failed (code {proc.returncode}): {err_tail}")
+        if has_words:
+            if await check_filter_available("drawtext") and font_path:
+                dt = build_drawtext_filter(word_boundaries, duration_s, font_path)
+                if dt:
+                    methods.append(("drawtext", dt))
 
-        with open(output_path, "rb") as f:
-            return f.read()
+            if await check_filter_available("subtitles"):
+                srt = build_srt(word_boundaries, duration_s)
+                if srt:
+                    with open(os.path.join(tmpdir, "captions.srt"), "w", encoding="utf-8") as f:
+                        f.write(srt)
+                    methods.append((
+                        "subtitles",
+                        "subtitles=captions.srt:force_style="
+                        "'FontName=DejaVu Sans,FontSize=22,"
+                        "PrimaryColour=&H00FFFFFF,"
+                        "OutlineColour=&H00000000,Outline=2,Shadow=0'"
+                    ))
+
+        methods.append(("none", ""))
+
+        last_error = None
+        for method_name, extra_vf in methods:
+            try:
+                if os.path.exists(output_path):
+                    os.remove(output_path)
+                cmd = _make_ffmpeg_cmd(
+                    ffmpeg_bin, image_path, audio_path, output_path,
+                    duration_s, zoompan_vf, extra_vf
+                )
+                await _run_ffmpeg(cmd, tmpdir)
+                with open(output_path, "rb") as f:
+                    video_bytes = f.read()
+                logger.info(f"✅ Video rendered with captions method: {method_name}")
+                return video_bytes, method_name
+            except Exception as e:
+                logger.warning(f"Render method '{method_name}' failed: {e}")
+                last_error = e
+                continue
+
+        raise Exception(f"All render methods failed. Last error: {last_error}")
 
 
 async def generate_full_video(
@@ -395,7 +460,7 @@ async def generate_full_video(
     narration: str,
     voice: str,
     progress_cb=None,
-):
+) -> dict:
     if len(narration) > MAX_NARRATION_CHARS:
         narration = narration[:MAX_NARRATION_CHARS]
 
@@ -406,12 +471,12 @@ async def generate_full_video(
             except Exception:
                 pass
 
-    await report("🤖 تحسين الوصف عبر Gemini...")
+    await report("🤖 Enhancing with Gemini...")
     enhanced = await enhance_with_gemini(image_desc, narration)
     image_prompt = enhanced["image_prompt"]
     narration_final = enhanced["narration"] or narration
 
-    await report("🎨 توليد الصورة + 🔊 توليد الصوت...")
+    await report("🎨 Generating image + 🔊 generating audio...")
     image_task = asyncio.create_task(generate_image(image_prompt))
     audio_task = asyncio.create_task(
         generate_audio_and_captions(narration_final, voice)
@@ -436,38 +501,20 @@ async def generate_full_video(
     if duration_s > MAX_DURATION_S:
         logger.warning(f"Duration {duration_s:.1f}s > {MAX_DURATION_S}s")
 
-    await report("📝 بناء الكابشنز...")
-    font_path = await ensure_arabic_font()
-    ass_ok = await check_ass_available()
-    ass_content = ""
-    has_captions = False
-    if word_boundaries and ass_ok:
-        ass_content = build_ass(word_boundaries, duration_s)
-        has_captions = bool(ass_content and font_path)
+    await report("📝 Building captions...")
+    font_path = await ensure_font()
 
-    await report("🎬 دمج الفيديو...")
-    try:
-        video_bytes = await render_video(
-            image_bytes, audio_bytes, ass_content, duration_s, font_path,
-            with_captions=has_captions,
-        )
-    except Exception as e:
-        err_str = str(e).lower()
-        if has_captions and ("ass" in err_str or "filter" in err_str or "font" in err_str):
-            logger.warning(f"Captions render failed, retrying without: {e}")
-            has_captions = False
-            video_bytes = await render_video(
-                image_bytes, audio_bytes, "", duration_s, font_path,
-                with_captions=False,
-            )
-        else:
-            raise
+    await report("🎬 Rendering video...")
+    video_bytes, caption_method = await render_video(
+        image_bytes, audio_bytes, word_boundaries, duration_s, font_path
+    )
 
     return {
         "video": video_bytes,
         "image_prompt": image_prompt,
         "narration": narration_final,
         "duration": duration_s,
-        "has_captions": has_captions,
+        "has_captions": caption_method != "none",
+        "caption_method": caption_method,
         "voice": voice,
     }
