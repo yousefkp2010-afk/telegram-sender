@@ -38,6 +38,82 @@ AVAILABLE_VOICES = {
 }
 DEFAULT_VOICE_KEY = "aria"
 
+# ═══ Image Styles ═══
+STYLES = {
+    "flat": {
+        "label": "Flat Design",
+        "prompt": (
+            "flat design illustration, minimalist, clean simple shapes, "
+            "solid flat colors, vector art style, no gradients, no 3D, "
+            "no realistic details, no photo, no textures, simple composition"
+        ),
+    },
+    "cartoon": {
+        "label": "Cartoon",
+        "prompt": (
+            "cartoon illustration, bold outlines, vibrant colors, "
+            "simple shapes, playful style, no realistic details, no photo"
+        ),
+    },
+    "anime": {
+        "label": "Anime",
+        "prompt": (
+            "anime style illustration, cel shading, clean lines, "
+            "Japanese animation style, expressive, no realistic details"
+        ),
+    },
+    "pixel": {
+        "label": "Pixel Art",
+        "prompt": (
+            "pixel art, 16-bit retro video game style, blocky, "
+            "sharp pixels, limited color palette"
+        ),
+    },
+    "comic": {
+        "label": "Comic Book",
+        "prompt": (
+            "comic book style illustration, bold ink lines, "
+            "halftone dots, vibrant colors, dynamic composition"
+        ),
+    },
+    "minimal": {
+        "label": "Minimalist",
+        "prompt": (
+            "minimalist art, simple geometric shapes, limited color palette, "
+            "white space, clean composition, no realistic details"
+        ),
+    },
+    "sketch": {
+        "label": "Pencil Sketch",
+        "prompt": (
+            "pencil sketch drawing, hand-drawn, graphite lines, monochrome, "
+            "artistic, no colors, no realistic details"
+        ),
+    },
+    "watercolor": {
+        "label": "Watercolor",
+        "prompt": (
+            "watercolor painting, soft washes, artistic, painterly, "
+            "organic, no realistic details"
+        ),
+    },
+    "3d": {
+        "label": "3D Render",
+        "prompt": (
+            "3D render, Pixar style, cute cartoon 3D, stylized, "
+            "smooth shading, soft lighting, no realistic details"
+        ),
+    },
+    "vector": {
+        "label": "Vector Art",
+        "prompt": (
+            "vector illustration, clean lines, flat colors, "
+            "geometric shapes, modern, no realistic details"
+        ),
+    },
+}
+DEFAULT_STYLE = "flat"
+
 FONT_URLS = [
     "https://github.com/dejavu-fonts/dejavu-fonts/raw/v2.37/ttf/DejaVuSans-Bold.ttf",
     "https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSans/hinted/ttf/NotoSans-Bold.ttf",
@@ -114,6 +190,7 @@ async def init_video_support():
         f"📋 Filters: ass={has_ass}, subtitles={has_subtitles}, "
         f"drawtext={has_drawtext}, zoompan={has_zoompan}"
     )
+    logger.info(f"🎨 Styles available ({len(STYLES)}): {', '.join(STYLES.keys())}")
 
 
 async def enhance_with_gemini(image_desc: str, narration: str) -> dict:
@@ -132,25 +209,22 @@ I'll give you an image description and a narration text (in any language).
 
 Return ONLY valid JSON with this exact structure:
 {{
-  "image_prompt": "detailed English description — cinematic, lighting, mood, atmosphere (15-25 words)",
+  "image_prompt": "English SCENE description ONLY — what's in the image, subject, composition, mood, colors, lighting (15-20 words)",
   "narration": "English narration — 5 to 8 words MAX, one very short sentence"
 }}
 
 ═══ CRITICAL RULES ═══
-1. image_prompt MUST be in English, detailed, cinematic
-2. narration MUST be in English (translate from input language)
-3. narration MUST be 5 to 8 words ONLY — VERY SHORT
-4. narration: ONE simple sentence, common vocabulary
-5. NO emojis, NO special characters, NO abbreviations
-6. Natural punctuation (period, comma)
-7. The user wants SUPER SHORT videos — do not exceed 8 words
+1. image_prompt: describe ONLY the SCENE CONTENT — subject, composition, mood, colors, lighting
+2. ⚠️ DO NOT mention art style, realism, photography, rendering, "cinematic", "photo", "3D", "anime", "cartoon" etc. — art style will be added separately
+3. narration: 5-8 words ONLY, English, one simple sentence
+4. NO emojis, NO special characters, NO abbreviations
+5. Natural punctuation (period, comma)
 
-═══ EXAMPLES of good narration ═══
-- "Golden sunset over calm ocean"
-- "A white cat plays outside"
-- "Rain falls on window"
-- "A beautiful flower in spring"
-- "City lights at night"
+═══ EXAMPLES of good image_prompt (scene only) ═══
+- "A white cat sitting by a window, warm afternoon light, cozy mood"
+- "Golden sun setting over a calm ocean, purple and orange sky"
+- "A single red rose in a garden, soft morning light, peaceful"
+- "A busy city street at night, bright neon lights, energetic"
 
 ═══ Input ═══
 Image description: {image_desc}
@@ -188,14 +262,20 @@ Narration: {narration}"""
     return {"image_prompt": image_desc, "narration": narration}
 
 
-async def generate_image(prompt: str) -> bytes:
-    encoded = urllib.parse.quote(prompt, safe="")
+async def generate_image(prompt: str, style_key: str = DEFAULT_STYLE) -> bytes:
+    """يولّد صورة بتطبيق الستايل المحدد."""
+    style = STYLES.get(style_key, STYLES[DEFAULT_STYLE])
+    full_prompt = f"{prompt}, {style['prompt']}"
+
+    logger.info(f"Image prompt (style={style_key}, {len(full_prompt)} chars): {full_prompt[:120]}...")
+
+    encoded = urllib.parse.quote(full_prompt, safe="")
     url = f"https://image.pollinations.ai/prompt/{encoded}"
     params = {
         "width": VIDEO_WIDTH,
         "height": VIDEO_HEIGHT,
         "nologo": "true",
-        "enhance": "true",
+        "enhance": "false",
         "seed": str(random.randint(1, 1000000)),
     }
     timeout = aiohttp.ClientTimeout(total=IMAGE_TIMEOUT_S)
@@ -230,7 +310,7 @@ async def generate_audio_and_captions(text: str, voice: str):
 
     logger.info(
         f"TTS result: {len(audio)} audio bytes, "
-        f"{len(word_boundaries)} word boundaries for {len(text)} chars"
+        f"{len(word_boundaries)} word boundaries"
     )
 
     return audio, word_boundaries
@@ -432,8 +512,7 @@ async def render_video(
 
     logger.info(
         f"Rendering: duration={duration_s:.2f}s, "
-        f"total_frames={total_frames}, "
-        f"zoom_inc={zoom_increment:.6f}"
+        f"total_frames={total_frames}, zoom_inc={zoom_increment:.6f}"
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -500,10 +579,15 @@ async def generate_full_video(
     image_desc: str,
     narration: str,
     voice: str,
+    style_key: str = DEFAULT_STYLE,
     progress_cb=None,
 ) -> dict:
     if len(narration) > MAX_NARRATION_CHARS:
         narration = narration[:MAX_NARRATION_CHARS]
+
+    if style_key not in STYLES:
+        logger.warning(f"Unknown style '{style_key}', using default '{DEFAULT_STYLE}'")
+        style_key = DEFAULT_STYLE
 
     async def report(msg):
         if progress_cb:
@@ -525,9 +609,12 @@ async def generate_full_video(
     logger.info(
         f"Final narration ({len(narration_final.split())} words): {narration_final}"
     )
+    logger.info(f"Style: {style_key} ({STYLES[style_key]['label']})")
 
     await report("🎨 Generating image + 🔊 generating audio...")
-    image_task = asyncio.create_task(generate_image(image_prompt))
+    image_task = asyncio.create_task(
+        generate_image(image_prompt, style_key)
+    )
     audio_task = asyncio.create_task(
         generate_audio_and_captions(narration_final, voice)
     )
@@ -572,4 +659,5 @@ async def generate_full_video(
         "has_captions": caption_method != "none",
         "caption_method": caption_method,
         "voice": voice,
+        "style": style_key,
     }
