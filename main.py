@@ -24,6 +24,8 @@ from video_gen import (
     init_video_support,
     AVAILABLE_VOICES,
     DEFAULT_VOICE_KEY,
+    STYLES,
+    DEFAULT_STYLE,
     GEMINI_API_KEY,
 )
 
@@ -262,7 +264,8 @@ async def _run_task(task: Task):
         log_event(f"🏁 Task #{task.task_id} انتهت (sent={task.sent}, failed={task.failed})")
 
 
-def is_authenticated(uid): return uid in AUTH_USERS
+def is_authenticated(uid):
+    return uid in AUTH_USERS
 
 
 async def require_auth(update, context):
@@ -284,28 +287,33 @@ async def start_cmd(update, context):
 
 
 async def ping_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     await update.message.reply_text("🏓 Pong!")
 
 
 async def help_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     await update.message.reply_text(
         "📋 الأوامر:\n\n"
         "/send <chat> <schedule> | <message> — إرسال رسالة\n"
         "/sendget <chat> [timeout=60s] | <message> — إرسال وانتظار الرد\n"
         "/superask @b1 & @b2 then @merger : <msg> — دمج آراء عدة بوتات\n"
         "/superask_full — عرض آخر /superask بالتفصيل الكامل\n"
-        "/animatedvideo [voice=x] <desc> | <narration> — فيديو قصير جدًا (5-8 كلمات إنجليزية)\n"
+        "/animatedvideo [voice=x] [style=y] <desc> | <narration> — فيديو قصير\n"
         "/ask — اسم بديل لـ /sendget\n"
         "/get <chat> [count] [save] [media] [download] — جلب الرسائل\n"
         "/tasks / /cancel / /stats / /log / /status / /whoami / /logout / /help\n\n"
         "📝 مثال /animatedvideo:\n"
         "/animatedvideo sunset over sea | The sun sets quietly on the ocean\n"
-        "/animatedvideo voice=guy white cat | A white cat plays in the garden\n\n"
+        "/animatedvideo style=anime white cat | A cat plays outside\n"
+        "/animatedvideo voice=guy style=pixel space | Stars fill the night sky\n\n"
         "🎤 الأصوات: aria (افتراضي), guy, jenny, ryan, sonia\n"
+        "🎨 الستايلات: flat (افتراضي), cartoon, anime, pixel, comic, minimal, "
+        "sketch, watercolor, 3d, vector\n"
         "🌍 الصوت والكابشنز بالإنجليزية (Gemini يترجم النص تلقائيًا)\n"
-        "✂️ التعليق الصوتي قصير جدًا (5-8 كلمات) — Gemini يحوّله للإنجليزية"
+        "✂️ التعليق الصوتي قصير جدًا (5-8 كلمات)"
     )
 
 
@@ -319,7 +327,8 @@ async def logout_cmd(update, context):
 
 
 async def status_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     if not USER_CLIENT:
         await update.message.reply_text("❌ عميل المستخدم غير مهيأ.")
         return
@@ -340,7 +349,8 @@ async def status_cmd(update, context):
 
 
 async def whoami_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     if not USER_CLIENT or not await USER_CLIENT.is_user_authorized():
         await update.message.reply_text("❌ الحساب غير متصل.")
         return
@@ -355,7 +365,8 @@ async def whoami_cmd(update, context):
 
 
 async def send_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     if not USER_CLIENT or not await USER_CLIENT.is_user_authorized():
         await update.message.reply_text("❌ الحساب الشخصي غير متصل.")
         return
@@ -1373,36 +1384,63 @@ async def animatedvideo_cmd(update, context):
     rest = text[first_space + 1:].strip() if first_space != -1 else ''
 
     if not rest:
+        voices_list = ", ".join(AVAILABLE_VOICES.keys())
+        styles_list = ", ".join(STYLES.keys())
         await update.message.reply_text(
             "🎬 الصيغة:\n"
-            "/animatedvideo [voice=اسم] <وصف الصورة> | <النص>\n\n"
+            "/animatedvideo [voice=اسم] [style=اسم] <وصف الصورة> | <النص>\n\n"
             "أمثلة:\n"
             "/animatedvideo sunset over sea | The sun sets quietly on the ocean\n"
-            "/animatedvideo voice=guy white cat | A white cat plays in the garden\n\n"
-            f"الأصوات المتاحة (إنجليزية): {', '.join(AVAILABLE_VOICES.keys())}\n"
+            "/animatedvideo style=anime white cat | A cat plays outside\n"
+            "/animatedvideo voice=guy style=pixel space | Stars fill the night sky\n\n"
+            f"🎤 الأصوات: {voices_list}\n"
             f"الافتراضي: {DEFAULT_VOICE_KEY}\n\n"
+            f"🎨 الستايلات: {styles_list}\n"
+            f"الافتراضي: {DEFAULT_STYLE} (Flat Design — بسيط، بعيد عن الواقعية)\n\n"
             "💡 التعليق الصوتي قصير جدًا (5-8 كلمات) — Gemini يحوّله للإنجليزية\n"
             "💡 يمكنك كتابة الوصف والنص بأي لغة — Gemini يترجمها"
         )
         return
 
     voice_key = DEFAULT_VOICE_KEY
-    if rest.lower().startswith('voice='):
-        end = rest.find(' ')
-        if end != -1:
-            vname = rest[6:end].strip().lower()
-            rest = rest[end + 1:].strip()
-            if vname in AVAILABLE_VOICES:
-                voice_key = vname
+    style_key = DEFAULT_STYLE
+
+    while True:
+        rest_lower = rest.lower()
+        if rest_lower.startswith('voice='):
+            end = rest.find(' ')
+            if end != -1:
+                vname = rest[6:end].strip().lower()
+                rest = rest[end + 1:].strip()
+                if vname in AVAILABLE_VOICES:
+                    voice_key = vname
+                else:
+                    await update.message.reply_text(
+                        f"⚠️ صوت غير معروف: {vname}\n"
+                        f"المتاح: {', '.join(AVAILABLE_VOICES.keys())}"
+                    )
+                    return
             else:
-                await update.message.reply_text(
-                    f"⚠️ صوت غير معروف: {vname}\n"
-                    f"المتاح: {', '.join(AVAILABLE_VOICES.keys())}"
-                )
+                await update.message.reply_text("❌ صيغة voice= غير صحيحة.")
+                return
+        elif rest_lower.startswith('style='):
+            end = rest.find(' ')
+            if end != -1:
+                sname = rest[6:end].strip().lower()
+                rest = rest[end + 1:].strip()
+                if sname in STYLES:
+                    style_key = sname
+                else:
+                    await update.message.reply_text(
+                        f"⚠️ ستايل غير معروف: {sname}\n"
+                        f"المتاح: {', '.join(STYLES.keys())}"
+                    )
+                    return
+            else:
+                await update.message.reply_text("❌ صيغة style= غير صحيحة.")
                 return
         else:
-            await update.message.reply_text("❌ صيغة voice= غير صحيحة.")
-            return
+            break
 
     voice = AVAILABLE_VOICES[voice_key]
 
@@ -1430,7 +1468,9 @@ async def animatedvideo_cmd(update, context):
             "سيُستخدم الوصف والنص كما هما (بدون تحسين)."
         )
 
-    status_msg = await update.message.reply_text("🎬 بدء الإنتاج...")
+    status_msg = await update.message.reply_text(
+        f"🎬 بدء الإنتاج...\n🎤 الصوت: {voice_key} | 🎨 الستايل: {style_key}"
+    )
 
     async def progress_update(msg):
         try:
@@ -1441,7 +1481,7 @@ async def animatedvideo_cmd(update, context):
     try:
         start = time.time()
         result = await generate_full_video(
-            image_desc, narration, voice, progress_update
+            image_desc, narration, voice, style_key, progress_update
         )
         elapsed = time.time() - start
 
@@ -1453,6 +1493,7 @@ async def animatedvideo_cmd(update, context):
         caption_lines = [
             f"🎬 فيديو جاهز ({result['duration']:.1f}s)",
             f"🎤 الصوت: {voice_key}",
+            f"🎨 الستايل: {STYLES[style_key]['label']} ({style_key})",
             f"⏱️ الإنتاج: {elapsed:.1f}ث",
             f"📊 الحجم: {len(result['video']) / 1024:.0f} KB",
             f"📝 الكابشنز: {result['caption_method']}",
@@ -1475,8 +1516,8 @@ async def animatedvideo_cmd(update, context):
 
         STATS['video_ok'] += 1
         log_event(
-            f"✅ /animatedvideo: {elapsed:.1f}s, "
-            f"{len(result['video']) // 1024}KB, captions={result['caption_method']}"
+            f"✅ /animatedvideo: {elapsed:.1f}s, style={style_key}, "
+            f"voice={voice_key}, captions={result['caption_method']}"
         )
 
     except Exception as e:
@@ -1490,7 +1531,8 @@ async def animatedvideo_cmd(update, context):
 
 
 async def tasks_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     if not TASKS:
         await update.message.reply_text("📋 لا توجد مهام نشطة.")
         return
@@ -1507,7 +1549,8 @@ async def tasks_cmd(update, context):
 
 
 async def cancel_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     if not context.args:
         await update.message.reply_text("❌ استخدم: /cancel <id> أو /cancel all")
         return
@@ -1528,7 +1571,8 @@ async def cancel_cmd(update, context):
 
 
 async def stats_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     active = len([t for t in TASKS.values() if t.running])
     await update.message.reply_text(
         f"📊 الإحصائيات:\n\n"
@@ -1545,7 +1589,8 @@ async def stats_cmd(update, context):
 
 
 async def log_cmd(update, context):
-    if not await require_auth(update, context): return
+    if not await require_auth(update, context):
+        return
     if not EVENT_LOG:
         await update.message.reply_text("📋 لا توجد أحداث.")
         return
