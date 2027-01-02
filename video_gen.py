@@ -108,10 +108,11 @@ async def init_video_support():
     has_ass = await check_filter_available("ass")
     has_subtitles = await check_filter_available("subtitles")
     has_drawtext = await check_filter_available("drawtext")
+    has_zoompan = await check_filter_available("zoompan")
 
     logger.info(
-        f"📋 Caption filters: ass={has_ass}, "
-        f"subtitles={has_subtitles}, drawtext={has_drawtext}"
+        f"📋 Filters: ass={has_ass}, subtitles={has_subtitles}, "
+        f"drawtext={has_drawtext}, zoompan={has_zoompan}"
     )
 
 
@@ -369,12 +370,9 @@ def _build_ffmpeg_cmd(
 ):
     return [
         ffmpeg_bin,
-        "-loop", "1",
-        "-r", str(VIDEO_FPS),
-        "-t", f"{duration_s:.2f}",
         "-i", image_path,
         "-i", audio_path,
-        "-filter_complex", f"[0:v]{full_vf}[v]",
+        "-filter_complex", full_vf,
         "-map", "[v]",
         "-map", "1:a",
         "-c:v", "libx264",
@@ -421,14 +419,21 @@ async def render_video(
         word_boundaries = narration_to_word_boundaries(narration_text, duration_s)
 
     ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
-    zoom_range = ZOOM_TARGET - 1.0
 
-    base_vf = (
-        f"scale={SCALE_UP_WIDTH}:{SCALE_UP_HEIGHT},"
-        f"scale=w='iw*(1+{zoom_range:.4f}*t/{duration_s:.2f})':"
-        f"h='ih*(1+{zoom_range:.4f}*t/{duration_s:.2f})':eval=frame,"
-        f"crop={VIDEO_WIDTH}:{VIDEO_HEIGHT}:"
-        f"(iw-{VIDEO_WIDTH})/2:(ih-{VIDEO_HEIGHT})/2"
+    total_frames = max(int(duration_s * VIDEO_FPS) + 2, 2)
+    zoom_increment = (ZOOM_TARGET - 1.0) / max(1, total_frames)
+
+    zoompan_vf = (
+        f"scale={SCALE_UP_WIDTH}:{SCALE_UP_HEIGHT}:flags=lanczos,"
+        f"zoompan=z='min(zoom+{zoom_increment:.6f},{ZOOM_TARGET})':"
+        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"d={total_frames}:s={VIDEO_WIDTH}x{VIDEO_HEIGHT}:fps={VIDEO_FPS}"
+    )
+
+    logger.info(
+        f"Rendering: duration={duration_s:.2f}s, "
+        f"total_frames={total_frames}, "
+        f"zoom_inc={zoom_increment:.6f}"
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -448,7 +453,7 @@ async def render_video(
             if dt_avail and font_path:
                 dt = build_drawtext_filter(word_boundaries, duration_s, font_path)
                 if dt:
-                    methods.append(("drawtext", f"{base_vf},{dt}"))
+                    methods.append(("drawtext", f"{zoompan_vf},{dt}[v]"))
 
             subs_avail = await check_filter_available("subtitles")
             if subs_avail:
@@ -465,9 +470,9 @@ async def render_video(
                         "PrimaryColour=&H00FFFFFF,"
                         "OutlineColour=&H00000000,Outline=2,Shadow=0'"
                     )
-                    methods.append(("subtitles", f"{base_vf},{subs_vf}"))
+                    methods.append(("subtitles", f"{zoompan_vf},{subs_vf}[v]"))
 
-        methods.append(("none", base_vf))
+        methods.append(("none", f"{zoompan_vf}[v]"))
 
         last_error = None
         for method_name, full_vf in methods:
@@ -517,7 +522,9 @@ async def generate_full_video(
         logger.info(f"Truncating narration from {len(words)} to 12 words")
         narration_final = " ".join(words[:12])
 
-    logger.info(f"Final narration ({len(narration_final.split())} words): {narration_final}")
+    logger.info(
+        f"Final narration ({len(narration_final.split())} words): {narration_final}"
+    )
 
     await report("🎨 Generating image + 🔊 generating audio...")
     image_task = asyncio.create_task(generate_image(image_prompt))
@@ -541,7 +548,9 @@ async def generate_full_video(
     except Exception as e:
         raise Exception(f"Duration detection failed: {e}")
 
-    logger.info(f"Audio duration: {duration_s:.2f}s, boundaries: {len(word_boundaries)}")
+    logger.info(
+        f"Audio duration: {duration_s:.2f}s, boundaries: {len(word_boundaries)}"
+    )
 
     if duration_s > MAX_DURATION_S:
         logger.warning(f"Duration {duration_s:.1f}s > {MAX_DURATION_S}s")
